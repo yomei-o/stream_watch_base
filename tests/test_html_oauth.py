@@ -1,6 +1,6 @@
 """画面の「Safieアカウントでログイン」ボタンを、本物のブラウザ（Playwright の Chromium）で押すテスト。
 認可サーバは test_oauth_mock.py の偽物。C++ / Python の両サーバで
-api_user.html / api_object.html / index.html を試す。
+api_user.html / api_object.html / batch.html を試す。
 
     pip install playwright && python -m playwright install chromium
     python tests/test_html_oauth.py
@@ -70,16 +70,16 @@ def run(kind, port, browser):
 
     ctx = browser.new_context()
     page = ctx.new_page()
-    page.goto(base + "/")
+    page.goto(base + "/html/batch.html")
     page.click("#btnOauth")
-    page.wait_for_url("**/html/index.html", timeout=15000)
+    page.wait_for_url("**/html/batch.html", timeout=15000)
     page.wait_for_selector("#main", state="visible", timeout=15000)
     check(page.inner_text("#who") == EMAIL, page.inner_text("#who"))
     check("storage=local" in page.inner_text("#cfg"), page.inner_text("#cfg"))
     # 会社に入っていない OAuth ユーザにはアップロード画面ではなく案内を出す
     check(page.is_visible("#noCompany") and not page.is_visible("#work"), "no-company message")
     ctx.close()
-    print("  PASS", kind, "index", flush=True)
+    print("  PASS", kind, "batch", flush=True)
 
 
 def main():

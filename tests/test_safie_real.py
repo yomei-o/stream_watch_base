@@ -8,7 +8,7 @@
     python tests/test_safie_real.py [--base http://127.0.0.1:8000] [--headed]
 
 確かめること:
-  1. index.html: Safie でログイン → 会社名 → 画面からアップロード（3 パート）→ probe → 結果のダウンロード
+  1. batch.html: Safie でログイン → 会社名 → 画面からアップロード（3 パート）→ probe → 結果のダウンロード
   2. api_user.html / api_object.html: Safie でログイン → トークンが使える
   3. チケット方式（gradio などブラウザ以外）: lbb_client でチケット → ブラウザでログイン → 受け取ったトークンで
      アップロード → ジョブ → ダウンロード
@@ -83,7 +83,7 @@ def sha256_file(path):
 def test_index(browser, base, email, pw, tmp, cleanup):
     ctx = browser.new_context(accept_downloads=True)
     page = ctx.new_page()
-    page.goto(base + "/")
+    page.goto(base + "/html/batch.html")
     page.click("#btnOauth")
     safie_login(page, email, pw, base)
     page.wait_for_selector("#main", state="visible", timeout=20000)
