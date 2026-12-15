@@ -50,7 +50,17 @@ lambda_batch_base とはソースを完全に分ける方針（ユーザーの�
 `docs/base_README.md` / `docs/base_RESUME.md`。**コピーしただけで、ここでのビルドとテストはまだ**。
 要らない Batch のデモを消すかどうかは、作りながら決める。
 
-## 次にやること（2026-12-16〜）
+## AWS から YouTube は引けない（2026-12-15 に確認）
+
+確認用の Lambda `yomei5-yt-probe`（東京、VPC の外、yt-dlp 2026.12.12、ロール `yomei5-lambda-role`）で、
+手元では引けている呉服橋・竹橋を引いたら、**呉服橋は「Sign in to confirm you're not a bot」、竹橋は「technical difficulties」**。
+YouTube はデータセンター（AWS）の IP を止めている。cookie を渡して避ける方法は YouTube の規約上やらない。
+
+→ AWS で動かすデモの映像は YouTube 以外にする。候補:
+* Safie のカメラ（本番で使いたいのはこちら。公開リポには Safie の部分を入れない）
+* 公開されている道路カメラの静止画・ストリーム（国や自治体のもの。使ってよい条件を確かめる）
+* 受信だけ手元（YouTube が引ける場所）に置き、静止画を S3 に上げて判定・画面・通知は AWS（ローカルでも動く作りなので形は変わらない）
+
 
 0. コピーしたものがここでビルドでき、テストが通ることを確かめる
 
