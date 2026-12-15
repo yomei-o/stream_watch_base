@@ -1,0 +1,5 @@
+third_party/
+build*/
+out/
+__pycache__/
+*.local.*
