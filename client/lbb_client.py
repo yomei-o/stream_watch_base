@@ -55,6 +55,10 @@ class Client:
         return self.call("/api/batch/v0/" + api, kw)
 
     # ---- ログイン ----
+    def watch(self, api: str, /, **kw) -> dict:
+        """常駐させるものの操作: /api/watch/v0/<api>（list / start / stop / log）"""
+        return self.call("/api/watch/v0/" + api, kw)
+
     def login(self, user: str, password: str) -> str:
         res = self.call("/api/user/v0/login", {"user": user, "password": password})
         self.token = res["access_token"]

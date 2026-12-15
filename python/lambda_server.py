@@ -18,6 +18,7 @@ from testsv_api_user import router as user_router
 from safieapi import router as auth_router
 from testsv_api_object import router as object_router
 from testsv_api_batch import router as batch_router
+from testsv_api_watch import router as watch_router
 
 
 def html_dir() -> str:
@@ -43,7 +44,7 @@ app.add_middleware(
 
 app.mount("/html", StaticFiles(directory=html_dir()), name="static")
 
-for r in (hello_router, user_router, auth_router, object_router, batch_router):
+for r in (hello_router, user_router, auth_router, object_router, batch_router, watch_router):
     app.include_router(r, prefix="/api")
 
 

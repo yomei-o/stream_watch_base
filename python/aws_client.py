@@ -213,3 +213,80 @@ def batch_terminate(job_id, reason):
     if not r.ok or r.status != 200:
         return False, batch_error(r)
     return True, ""
+
+
+# ---- ECS と CloudWatch Logs（JSON 1.1。X-Amz-Target で操作を選ぶ） ----
+
+def json11_call(service: str, target: str, body: dict) -> HttpResult:
+    """service: "ecs" か "logs"。target 例: AmazonEC2ContainerServiceV20141113.UpdateService"""
+    host = env(service.upper() + "_ENDPOINT_HOST", "%s.%s.amazonaws.com" % (service, region()))
+    b = json.dumps(body, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    creds = sv.Credentials.from_env()
+    if not creds.valid():
+        r = HttpResult()
+        r.error = "AWS credentials are not set"
+        return r
+    h = sv.sign_headers("POST", host, "/", [], {"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": target},
+                        b, region(), service, creds)
+    return send("https", host, "POST", "/", h, b)
+
+
+def json11_error(name: str, r: HttpResult) -> str:
+    if not r.ok:
+        return r.error
+    try:
+        j = json.loads(r.body)
+        return "%s HTTP %d %s" % (name, r.status, j.get("message", j.get("Message", "")))
+    except Exception:
+        return "%s HTTP %d" % (name, r.status)
+
+
+ECS = "AmazonEC2ContainerServiceV20141113."
+
+
+def ecs_describe_service(cluster, service):
+    """({desired, running, pending, event, event_time} or None, err)"""
+    r = json11_call("ecs", ECS + "DescribeServices", {"cluster": cluster, "services": [service]})
+    if not r.ok or r.status != 200:
+        return None, json11_error("ECS", r)
+    try:
+        for s in json.loads(r.body).get("services", []):
+            ev = (s.get("events") or [{}])[0]
+            return {"desired": int(s.get("desiredCount", 0)), "running": int(s.get("runningCount", 0)),
+                    "pending": int(s.get("pendingCount", 0)), "event": ev.get("message", ""),
+                    "event_time": float(ev.get("createdAt", 0) or 0)}, ""
+    except Exception:
+        pass
+    return None, "no such service: " + service
+
+
+def ecs_set_desired(cluster, service, count):
+    r = json11_call("ecs", ECS + "UpdateService", {"cluster": cluster, "service": service, "desiredCount": int(count)})
+    if not r.ok or r.status != 200:
+        return False, json11_error("ECS", r)
+    return True, ""
+
+
+def logs_tail(group, lines):
+    """最新のストリームの最後の lines 行。(list, err)。グループやストリームが無ければ空"""
+    r = json11_call("logs", "Logs_20140328.DescribeLogStreams",
+                    {"logGroupName": group, "orderBy": "LastEventTime", "descending": True, "limit": 1})
+    if not r.ok or r.status != 200:
+        if r.ok and b"ResourceNotFoundException" in r.body:
+            return [], ""
+        return [], json11_error("Logs", r)
+    try:
+        streams = json.loads(r.body).get("logStreams", [])
+    except Exception:
+        return [], "bad DescribeLogStreams response"
+    if not streams:
+        return [], ""
+    r = json11_call("logs", "Logs_20140328.GetLogEvents",
+                    {"logGroupName": group, "logStreamName": streams[0].get("logStreamName", ""),
+                     "limit": int(lines), "startFromHead": False})
+    if not r.ok or r.status != 200:
+        return [], json11_error("Logs", r)
+    try:
+        return [str(e.get("message", "")).rstrip("\n") for e in json.loads(r.body).get("events", [])], ""
+    except Exception:
+        return [], "bad GetLogEvents response"

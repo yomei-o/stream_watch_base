@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>常駐の操作 — ログイン</title>
+<link rel="stylesheet" href="../app/app.css">
+<style>:root { --accent: #6d28d9; }</style>
+</head>
+<body>
+<div class="login">
+  <div class="card">
+    <h1>常駐の操作</h1>
+    <p class="muted">ライブカメラの受信や解析など、ずっと動かしておくものを起動・停止します。</p>
+    <input id="user" type="text" placeholder="ユーザ名" autocomplete="username">
+    <input id="pass" type="password" placeholder="パスワード" autocomplete="current-password">
+    <button id="btnLogin" class="primary">ログイン</button>
+    <div class="or">または</div>
+    <button id="btnOauth">Safie アカウントでログイン</button>
+    <p id="loginMsg" class="err"></p>
+  </div>
+</div>
+<script src="../app/lbb_app.js"></script>
+<script>LBB.loginPage("/html/watch/index.html");</script>
+</body>
+</html>

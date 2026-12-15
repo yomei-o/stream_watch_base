@@ -61,29 +61,38 @@ YouTube はデータセンター（AWS）の IP を止めている。cookie を�
 * 公開されている道路カメラの静止画・ストリーム（国や自治体のもの。使ってよい条件を確かめる）
 * 受信だけ手元（YouTube が引ける場所）に置き、静止画を S3 に上げて判定・画面・通知は AWS（ローカルでも動く作りなので形は変わらない）
 
-## AWS: 常駐コンテナの起動・停止（2026-12-15、動作確認済み）
+## 常駐させるものの起動・停止（watch API、2026-12-15、ローカルと AWS で動作確認済み）
 
-中身は試し用の計算（`demo/compute/compute_worker.py`: 円周率の桁と素数、10 秒おきにログ）。名前は全部 `yomei5-`。
-* VPC `yomei5-vpc`（10.55.0.0/16）、公開サブネット 1 つ（ap-northeast-1a）、IGW、SG `yomei5-task-sg`（入りは無し）
-* ECS クラスタ `yomei5-cluster`、タスク定義 `yomei5-compute`（`python:3.12-slim`、0.25 vCPU / 512 MB、
-  スクリプトは今はタスク定義に base64 で埋めている → のちに S3 の _app から）、サービス `yomei5-compute`（最初は 0 台）、
-  ログ `/yomei5/compute`（7 日）、実行ロール `yomei5-ecs-exec`
-* 操作の Lambda `yomei5-control`（`demo/compute/control_lambda.py`、関数 URL、ロール `yomei5-lambda-role` に
-  ecs:UpdateService/DescribeServices/ListTasks/DescribeTasks と logs の読み取り）。ページで鍵（環境変数 CONTROL_KEY、
-  手元の scratchpad の yomei5_ctl.local.env）を入れて起動・停止。鍵はのちにベースのログインに置き換える
-* 実測: 起動ボタンから動き出すまで 24 秒、ログが出るまで 30 秒。停止ボタンから 36 秒で SIGTERM を受けて終了
-  （最後の行「stopped by SIGTERM after 71 s」）。関数 URL には lambda:InvokeFunctionUrl だけ付ければ足りた
+* API: `POST /api/watch/v0/list` / `start` / `stop` / `log`（C++ `cpp/main/testsv_api_watch.h`、Python
+  `python/testsv_api_watch.py`、同じ応答・同じ fail message）。ログインしていて会社に入っている人が使える
+  （いまは会社を問わず同じものを操作する）。何を常駐させるかは `spec/watchers.json`
+* runner: `ECS_CLUSTER` があれば ECS のサービス `ECS_SERVICE_PREFIX`+名前 の desiredCount を 1/0、ログは
+  CloudWatch Logs `LOG_GROUP_PREFIX`+名前。無ければローカルの子プロセス（`DATA_ROOT/watch/<名前>/` に pid・state.json・log.txt。
+  停止は POSIX は SIGTERM、Windows は TerminateProcess）
+* 画面: `html/watch/login.html`（20 行）と `index.html`。ログインや会社は lambda_batch_base の部品（`LBB.loginPage` /
+  `LBB.mainPage`）をそのまま使う
+* テスト: `tests/test_watch.py`（C++ / Python の両方で起動→ログ→二重起動しない→停止→すぐ落ちるもの→失敗系）。
+  コピーしてきた test_e2e_local / test_projects / test_oauth_mock / test_apps_ui もこのリポで全部通った
+* ビルド: `sh tools/build_lowpri.sh [ターゲット]`（優先度を下げて VS 2022 で）
+* 中身は試し用の計算（`demo/compute/compute_worker.py`: 円周率の桁と素数、10 秒おきにログ。SIGTERM で終わる）
 
-## AWS: ベースのサーバ（Python 版）と test 会社（2026-12-15）
+## AWS（2026-12-15 の終わりの形。名前は yomei5-）
 
-* Lambda `yomei5-app`（Python 版、関数 URL）を **yomei4 の VPC に** 置いた（ユーザーの判断。RDS が yomei4 の VPC の中にあるため）。
-  RDS は lambda_batch_base と同じインスタンスで、**DB は別の `yomei5`**（ユーザ・会社・データは分かれている）。
-  ロール `yomei5-app-role`（VPC アクセスだけ）。Batch は使わない（`JOB_RUNNER=none`）。Safie の OAuth は未設定（ローカルアカウントだけ）
-* zip は `deploy/lambda/package.sh` をこのリポで（C++ の部品は lambda_batch_base と同じソースのビルドを使った）
-* DB `yomei5` は VPC の中で一度だけ動かす Lambda（`yomei5-dbinit`、作って消した）で CREATE DATABASE
-* `client/make_demo_user.py` で **会社 test / ユーザ test**（パスワードは lambda_batch_base の test と同じ）。ログインを確認。
-  管理者 root のパスワードと環境変数は手元の scratchpad の `yomei5_app.local.json`（リポには入れない）
-* 計算コンテナ（ECS）は yomei5 の VPC のまま。操作ページはまだ別の Lambda（`yomei5-control`、鍵）→ yomei5-app のログインに入れる
+* **全部 yomei4 の VPC**（ユーザーの判断。RDS が yomei4 の VPC にあるため）。yomei5 の VPC、確認用の Lambda
+  （yomei5-yt-probe、yomei5-control）とそのロール（yomei5-lambda-role）は消した
+* サーバ: Python 版 `yomei5-app`、C++ 版 `yomei5-app-2`（どちらも関数 URL、yomei4 のプライベートサブネット、
+  NAT で外へ）。ロール `yomei5-app-role`（VPC アクセス、ECS の UpdateService/DescribeServices を yomei5-cluster のサービスに、
+  Logs の読み取りを /yomei5/*）。環境変数に `ECS_CLUSTER=yomei5-cluster` `ECS_SERVICE_PREFIX=yomei5-` `LOG_GROUP_PREFIX=/yomei5/`
+* DB: lambda_batch_base と同じ RDS の中の別の DB `yomei5`（VPC の中で一度だけ動かす Lambda で CREATE DATABASE、作って消した）
+* 会社 test / ユーザ test（パスワードは lambda_batch_base の test と同じ）。自動テストは別のユーザ autotest
+  （test でログインするとユーザーのセッションを追い出すため）。管理者 root・autotest のパスワードと環境変数は
+  手元の scratchpad の `yomei5_*.local.*`（リポには入れない）
+* ECS: クラスタ `yomei5-cluster`、タスク定義 `yomei5-compute`（`python:3.12-slim`、0.25 vCPU / 512 MB、スクリプトは
+  いまはタスク定義に base64 で埋めている → のちに S3 の _app から）、サービス `yomei5-compute`（最初は 0 台、
+  yomei4 のプライベートサブネット、SG `yomei5-task-sg` は出るだけ）、ログ `/yomei5/compute`（7 日）、実行ロール `yomei5-ecs-exec`
+* 実測（画面から）: 起動を押して動き出すまで 26〜30 秒、最初のログまで 32〜37 秒。停止を押して止まるまで約 40 秒（SIGTERM で終わる）
+* zip は `deploy/lambda/package.sh` をこのリポで（`spec/watchers.json` も入れるようにした）。C++ は WSL で
+  `toolchain-x86_64.cmake`、`-DUSE_MYSQL=ON`
 
 ## 次にやること（2026-12-16〜）
 

@@ -317,6 +317,125 @@ inline bool batch_terminate(const std::string& job_id, const std::string& reason
     return true;
 }
 
+// ---- ECS と CloudWatch Logs（JSON 1.1。X-Amz-Target で操作を選ぶ） ----
+// service: "ecs" か "logs"。target 例: AmazonEC2ContainerServiceV20141113.UpdateService
+inline HttpResult json11_call(const std::string& service, const std::string& target, const json& body)
+{
+    std::string up = service;
+    for (auto& c : up) c = (char)toupper((unsigned char)c);
+    std::string host = app::env((up + "_ENDPOINT_HOST").c_str(), service + "." + region() + ".amazonaws.com");
+    std::string b = body.dump();
+    auto creds = aws::Credentials::from_env();
+    if (!creds.valid()) {
+        HttpResult r;
+        r.error = "AWS credentials are not set";
+        return r;
+    }
+    auto h = aws::sign_headers("POST", host, "/", {},
+                               {{"Content-Type", "application/x-amz-json-1.1"}, {"X-Amz-Target", target}}, b,
+                               region(), service, creds);
+    return send("https", host, "POST", "/", h, b);
+}
+
+inline std::string json11_error(const std::string& name, const HttpResult& r)
+{
+    if (!r.ok) return r.error;
+    try {
+        json j = json::parse(r.body);
+        return name + " HTTP " + std::to_string(r.status) + " " + j.value("message", j.value("Message", ""));
+    } catch (...) {
+        return name + " HTTP " + std::to_string(r.status);
+    }
+}
+
+static const char* const ECS_TARGET = "AmazonEC2ContainerServiceV20141113.";
+
+struct EcsService {
+    bool found = false;
+    int desired = 0, running = 0, pending = 0;
+    std::string event;
+    double event_time = 0;
+};
+
+inline EcsService ecs_describe_service(const std::string& cluster, const std::string& service, std::string& err)
+{
+    EcsService o;
+    auto r = json11_call("ecs", std::string(ECS_TARGET) + "DescribeServices",
+                         {{"cluster", cluster}, {"services", {service}}});
+    if (!r.ok || r.status != 200) {
+        err = json11_error("ECS", r);
+        return o;
+    }
+    try {
+        json j = json::parse(r.body);
+        for (auto& s : j.value("services", json::array())) {
+            o.found = true;
+            o.desired = s.value("desiredCount", 0);
+            o.running = s.value("runningCount", 0);
+            o.pending = s.value("pendingCount", 0);
+            auto ev = s.value("events", json::array());
+            if (!ev.empty()) {
+                o.event = ev[0].value("message", "");
+                if (ev[0].contains("createdAt") && ev[0]["createdAt"].is_number())
+                    o.event_time = ev[0]["createdAt"].get<double>();
+            }
+            return o;
+        }
+    } catch (...) {
+    }
+    err = "no such service: " + service;
+    return o;
+}
+
+inline bool ecs_set_desired(const std::string& cluster, const std::string& service, int count, std::string& err)
+{
+    auto r = json11_call("ecs", std::string(ECS_TARGET) + "UpdateService",
+                         {{"cluster", cluster}, {"service", service}, {"desiredCount", count}});
+    if (!r.ok || r.status != 200) {
+        err = json11_error("ECS", r);
+        return false;
+    }
+    return true;
+}
+
+// 最新のストリームの最後の lines 行。グループやストリームが無ければ空
+inline std::vector<std::string> logs_tail(const std::string& group, int lines, std::string& err)
+{
+    std::vector<std::string> out;
+    auto r = json11_call("logs", "Logs_20140328.DescribeLogStreams",
+                         {{"logGroupName", group}, {"orderBy", "LastEventTime"}, {"descending", true}, {"limit", 1}});
+    if (!r.ok || r.status != 200) {
+        if (r.ok && r.body.find("ResourceNotFoundException") != std::string::npos) return out;
+        err = json11_error("Logs", r);
+        return out;
+    }
+    std::string stream;
+    try {
+        auto st = json::parse(r.body).value("logStreams", json::array());
+        if (st.empty()) return out;
+        stream = st[0].value("logStreamName", "");
+    } catch (...) {
+        err = "bad DescribeLogStreams response";
+        return out;
+    }
+    r = json11_call("logs", "Logs_20140328.GetLogEvents",
+                    {{"logGroupName", group}, {"logStreamName", stream}, {"limit", lines}, {"startFromHead", false}});
+    if (!r.ok || r.status != 200) {
+        err = json11_error("Logs", r);
+        return out;
+    }
+    try {
+        for (auto& e : json::parse(r.body).value("events", json::array())) {
+            std::string m = e.value("message", "");
+            while (!m.empty() && m.back() == '\n') m.pop_back();
+            out.push_back(m);
+        }
+    } catch (...) {
+        err = "bad GetLogEvents response";
+    }
+    return out;
+}
+
 }  // namespace awsc
 
 #endif

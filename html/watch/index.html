@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>常駐の操作</title>
+<link rel="stylesheet" href="../app/app.css">
+<style>
+  :root { --accent: #6d28d9; }
+  .wrow { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .wrow h2 { margin: 0; font-size: 17px; }
+  .state { font-weight: 700; padding: 2px 10px; border-radius: 10px; font-size: 13px; }
+  .s-running { background: #dcfce7; color: #166534; }
+  .s-starting, .s-stopping { background: #fef3c7; color: #92400e; }
+  .s-stopped { background: #e5e7eb; color: #374151; }
+  pre.log { background: #111; color: #ddd; padding: 10px; border-radius: 6px; white-space: pre-wrap; font-size: 12px;
+            min-height: 4em; max-height: 360px; overflow: auto; margin: 10px 0 0; }
+  .ev { font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>常駐の操作</h1>
+  <span class="who"><span id="who"></span>（<span id="company"></span>）</span>
+  <button id="btnLogout">ログアウト</button>
+</header>
+<main>
+  <p id="noCompany" class="card err" hidden>会社に登録されていません。会社の管理者に、このアカウントを会社のメンバーに追加してもらってください。</p>
+  <div id="work" hidden>
+    <p class="muted" id="runnerNote"></p>
+    <div id="list"></div>
+  </div>
+</main>
+<script src="../app/lbb_app.js"></script>
+<script>
+const {$, esc} = LBB;
+const watch = (name, body) => LBB.api("/api/watch/v0/" + name, body);
+const STATE = {running: "動いています", starting: "起動中", stopping: "停止中", stopped: "止まっています"};
+const fmtTime = (t) => t ? new Date(t * 1000).toLocaleString("ja-JP") : "";
+const busy = new Set();
+
+function render(ws) {
+  const box = $("list");
+  for (const w of ws) {
+    let card = document.getElementById("w-" + w.name);
+    if (!card) {
+      card = document.createElement("div");
+      card.className = "card";
+      card.id = "w-" + w.name;
+      card.innerHTML = `<div class="wrow"><h2>${esc(w.title)}</h2><span class="state"></span>
+        <button class="primary b-start">起動</button><button class="b-stop">停止</button></div>
+        <p class="muted ev"></p><pre class="log">（ログを読み込み中）</pre>`;
+      card.querySelector(".b-start").onclick = () => act(w.name, "start");
+      card.querySelector(".b-stop").onclick = () => act(w.name, "stop");
+      box.appendChild(card);
+    }
+    const st = card.querySelector(".state");
+    st.className = "state s-" + w.state;
+    st.textContent = STATE[w.state] || w.state;
+    card.querySelector(".ev").textContent = (w.event ? w.event : "") + (w.event_time ? "（" + fmtTime(w.event_time) + "）" : "");
+    const b = busy.has(w.name);
+    card.querySelector(".b-start").disabled = b || w.desired > 0;
+    card.querySelector(".b-stop").disabled = b || (w.desired === 0 && w.state === "stopped");
+  }
+}
+
+async function act(name, what) {
+  busy.add(name);
+  try { render([(await watch(what, {name})).watcher]); }
+  catch (e) { alert((what === "start" ? "起動" : "停止") + "できませんでした: " + e.message); }
+  finally { busy.delete(name); refresh(); }
+}
+
+async function refresh() {
+  try {
+    const r = await watch("list");
+    $("runnerNote").textContent = r.runner === "ecs" ? "AWS の ECS（Fargate）で動かします。起動・停止には 30 秒ほどかかります。"
+                                                      : "このサーバの上で、別のプロセスとして動かします（ローカル）。";
+    render(r.watchers);
+    for (const w of r.watchers) {
+      const pre = document.querySelector("#w-" + w.name + " .log");
+      const lines = (await watch("log", {name: w.name, lines: 30})).lines;
+      const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+      pre.textContent = lines.length ? lines.join("\n") : "（ログはまだありません）";
+      if (atBottom) pre.scrollTop = pre.scrollHeight;
+    }
+  } catch (e) { console.warn(e); }
+}
+
+(async () => {
+  const config = await LBB.mainPage("/html/watch/login.html");
+  if (!config || !config.company) return;
+  await refresh();
+  setInterval(refresh, 5000);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "_comment": [
+    "常駐させるもの（stream_watch_base の watch API で起動・停止する）。C++ / Python のサーバが同じものを読む。",
+    "local: ローカル（ECS_CLUSTER が無いとき）に子プロセスとして動かすコマンド。{python} は環境変数 PYTHON",
+    "（無ければ Windows は python、それ以外は python3）、{root} は環境変数 WATCH_ROOT（無ければカレント）に置き換える。",
+    "AWS（ECS_CLUSTER があるとき）は ECS のサービス ECS_SERVICE_PREFIX + 名前 の desiredCount を 1 / 0 にし、",
+    "ログは CloudWatch Logs の LOG_GROUP_PREFIX + 名前 から読む"
+  ],
+  "watchers": {
+    "compute": {
+      "title": "計算（円周率と素数）",
+      "local": ["{python}", "-u", "{root}/demo/compute/compute_worker.py"]
+    }
+  }
+}

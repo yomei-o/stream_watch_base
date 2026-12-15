@@ -34,6 +34,7 @@
 #endif
 #ifdef ENABLE_API_BATCH
 #include "testsv_api_batch.h"
+#include "testsv_api_watch.h"
 #endif
 
 static std::string html_dir()
@@ -88,6 +89,7 @@ int main()
 #endif
 #ifdef ENABLE_API_BATCH
     batch::init_api_batch(svr);
+    watch::init_api_watch(svr);
 #endif
 
     fprintf(stderr, "http server started port=%d html=%s\n", port, hd.c_str());
