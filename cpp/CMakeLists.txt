@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(lambda_batch_base CXX C)
+project(stream_watch_base CXX C)
 
 # Windows: cmake -S cpp -B build -G "Visual Studio 17 2022" -A x64 && cmake --build build --config Release
 # Linux  : cmake -S cpp -B build-linux -DCMAKE_BUILD_TYPE=Release && cmake --build build-linux -j
@@ -36,24 +36,11 @@ endif()
 add_executable(lambda-adapter adapter/lambda_web_adapter.cpp)
 target_include_directories(lambda-adapter PRIVATE main adapter)
 
-# Batch で動かす解析ワーカー
-add_executable(batch_worker ../batch/cpp/batch_worker.cpp)
-target_include_directories(batch_worker PRIVATE main)
-
 # テスト用
 add_executable(sigv4_cli ../tests/cpp/sigv4_cli.cpp)
 target_include_directories(sigv4_cli PRIVATE main)
 
-set(TARGETS lambda_server lambda-adapter batch_worker sigv4_cli)
-
-# Gradio の画面（任意）: -DGRADIO_CPP_DIR=<yomei-o/gradio_cpp を置いた場所>
-# httplib.h と json.hpp は main/ のもの（mbedtls で https が使える版）を先に見つけさせる
-set(GRADIO_CPP_DIR "" CACHE PATH "gradio_cpp の場所（空ならビルドしない）")
-if(GRADIO_CPP_DIR)
-  add_executable(gradio_app ../client/gradio_app.cpp)
-  target_include_directories(gradio_app PRIVATE main openssl include ../client ${GRADIO_CPP_DIR}/include ${GRADIO_CPP_DIR}/third_party)
-  list(APPEND TARGETS gradio_app)
-endif()
+set(TARGETS lambda_server lambda-adapter sigv4_cli)
 
 foreach(t ${TARGETS})
   if(WIN32)

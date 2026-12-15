@@ -12,7 +12,7 @@ import secrets
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lbb_client import ApiError, Client  # noqa: E402
+from swb_client import ApiError, Client  # noqa: E402
 
 ROOT_GUID = "0" * 32
 

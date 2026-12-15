@@ -19,8 +19,8 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "client"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lbb_client import Client  # noqa: E402
-from test_e2e_local import check, wait_up  # noqa: E402
+from swb_client import Client  # noqa: E402
+from helpers import check, wait_up  # noqa: E402
 
 MOCK_PORT = 18170
 EMAIL = "oauth-user@example.com"
@@ -95,11 +95,11 @@ def frag(url):
 def run(kind, port, workdir):
     base = "http://127.0.0.1:%d" % port
     env = dict(os.environ)
-    for k in ("S3_BUCKET", "BATCH_JOB_QUEUE", "DATABASE_URL", "RDS_PROXY_HOST", "REDIRECT_URI"):
+    for k in ("S3_BUCKET", "ECS_CLUSTER", "DATABASE_URL", "RDS_PROXY_HOST", "REDIRECT_URI"):
         env.pop(k, None)
     m = "http://127.0.0.1:%d" % MOCK_PORT
     env.update({"ADMIN_PASSWORD": "adminpw", "PORT": str(port), "HTML_DIR": os.path.join(ROOT, "html"),
-                "JOBS_SPEC": os.path.join(ROOT, "spec", "jobs.json"), "PYTHONUTF8": "1",
+                "WATCHERS_SPEC": os.path.join(ROOT, "spec", "watchers.json"), "PYTHONUTF8": "1",
                 "SAFIE_CLIENT_ID": "cid", "SAFIE_CLIENT_SECRET": "sec",
                 "SAFIE_AUTHORIZE_URL": m + "/authorize", "SAFIE_TOKEN_URL": m + "/token",
                 "SAFIE_USER_INFO_URL": m + "/userinfo"})
@@ -120,7 +120,7 @@ def run(kind, port, workdir):
               seen["authorize"]["redirect_uri"] == base + "/api/auth/safie/callback", seen["authorize"])
         check(seen["token"]["grant_type"] == "authorization_code", seen["token"])
         c.token = f["access_token"]
-        check(c.config()["status"] == "success", "session works for batch api")
+        check(c.config()["status"] == "success", "session works for watch api")
         u = c.call("/api/user/v0/token", {}, need_success=False)
         check(u.get("status") == "success", u)
 

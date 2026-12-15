@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from playwright.sync_api import sync_playwright  # noqa: E402
 
-from test_e2e_local import check, wait_up  # noqa: E402
+from helpers import check, wait_up  # noqa: E402
 
 ROOT_GUID = "0" * 32
 
@@ -31,10 +31,10 @@ def api(base, path, body, token):
 
 def start(kind, port, wd):
     env = dict(os.environ)
-    for k in ("S3_BUCKET", "BATCH_JOB_QUEUE", "DATABASE_URL", "RDS_PROXY_HOST", "SAFIE_CLIENT_ID"):
+    for k in ("S3_BUCKET", "ECS_CLUSTER", "DATABASE_URL", "RDS_PROXY_HOST", "SAFIE_CLIENT_ID"):
         env.pop(k, None)
     env.update({"ADMIN_PASSWORD": "admin", "PORT": str(port), "HTML_DIR": os.path.join(ROOT, "html"),
-                "JOBS_SPEC": os.path.join(ROOT, "spec", "jobs.json"), "PYTHONUTF8": "1"})
+                "WATCHERS_SPEC": os.path.join(ROOT, "spec", "watchers.json"), "PYTHONUTF8": "1"})
     cmd = ([os.path.join(ROOT, "build", "Release", "lambda_server.exe" if os.name == "nt" else "lambda_server")]
            if kind == "cpp" else [sys.executable, os.path.join(ROOT, "python", "lambda_server.py")])
     p = subprocess.Popen(cmd, cwd=wd, env=env, stdout=open(os.path.join(wd, "server.log"), "wb"),

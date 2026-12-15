@@ -1,4 +1,4 @@
-// S3（マルチパートアップロード・presigned URL）と AWS Batch を SDK なしで呼ぶ。
+// S3（マルチパートアップロード・presigned URL）、ECS、CloudWatch Logs を SDK なしで呼ぶ。
 // 署名は aws_sigv4.h。Python 版は python/aws_client.py（同じ関数名・同じ戻り値）。
 //
 // 環境変数: AWS_REGION, S3_BUCKET, AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN
@@ -239,79 +239,6 @@ inline bool s3_delete(const std::string& key, std::string& err)
     auto r = s3_call("DELETE", key, {});
     if (!r.ok || (r.status != 204 && r.status != 200)) {
         err = s3_error(r);
-        return false;
-    }
-    return true;
-}
-
-// ---- AWS Batch（REST + JSON） ----
-inline HttpResult batch_call(const std::string& path, const json& body)
-{
-    std::string host = app::env("BATCH_ENDPOINT_HOST", "batch." + region() + ".amazonaws.com");
-    std::string b = body.dump();
-    auto creds = aws::Credentials::from_env();
-    if (!creds.valid()) {
-        HttpResult r;
-        r.error = "AWS credentials are not set";
-        return r;
-    }
-    auto h = aws::sign_headers("POST", host, path, {}, {{"Content-Type", "application/json"}}, b, region(),
-                               "batch", creds);
-    return send("https", host, "POST", path, h, b);
-}
-
-inline std::string batch_error(const HttpResult& r)
-{
-    if (!r.ok) return r.error;
-    try {
-        json j = json::parse(r.body);
-        return "Batch HTTP " + std::to_string(r.status) + " " + j.value("message", j.value("Message", ""));
-    } catch (...) {
-        return "Batch HTTP " + std::to_string(r.status);
-    }
-}
-
-// 戻り値: Batch の jobId（失敗なら空）
-inline std::string batch_submit(const std::string& name, const std::string& queue, const std::string& definition,
-                                const json& parameters, std::string& err)
-{
-    json req = {{"jobName", name}, {"jobQueue", queue}, {"jobDefinition", definition}, {"parameters", parameters}};
-    auto r = batch_call("/v1/submitjob", req);
-    if (!r.ok || r.status != 200) {
-        err = batch_error(r);
-        return "";
-    }
-    try {
-        return json::parse(r.body).value("jobId", "");
-    } catch (...) {
-        err = "bad SubmitJob response";
-        return "";
-    }
-}
-
-// 戻り値: {status, statusReason}（取れなければ null）
-inline json batch_describe(const std::string& job_id, std::string& err)
-{
-    auto r = batch_call("/v1/describejobs", {{"jobs", {job_id}}});
-    if (!r.ok || r.status != 200) {
-        err = batch_error(r);
-        return nullptr;
-    }
-    try {
-        json j = json::parse(r.body);
-        for (auto& x : j["jobs"]) {
-            return {{"status", x.value("status", "")}, {"statusReason", x.value("statusReason", "")}};
-        }
-    } catch (...) {
-    }
-    return nullptr;
-}
-
-inline bool batch_terminate(const std::string& job_id, const std::string& reason, std::string& err)
-{
-    auto r = batch_call("/v1/terminatejob", {{"jobId", job_id}, {"reason", reason}});
-    if (!r.ok || r.status != 200) {
-        err = batch_error(r);
         return false;
     }
     return true;

@@ -1,4 +1,4 @@
-// lambda_batch_base の HTTP サーバ（C++）。Python 版は python/lambda_server.py。
+// stream_watch_base の HTTP サーバ（C++）。Python 版は python/lambda_server.py。
 //
 // ローカル:  PORT=8000 ./lambda_server        （http://127.0.0.1:8000/html/index.html）
 // Lambda  :  bootstrap が lambda-adapter と一緒に起動する（ポート 8080）
@@ -9,9 +9,9 @@
 #define ENABLE_API_USER 1
 #define ENABLE_API_AUTH 1
 #define ENABLE_API_OBJECT 1
-#define ENABLE_API_BATCH 1
+#define ENABLE_API_WATCH 1
 
-// HTTPS（OAuth のトークン取得・S3・Batch）。OpenSSL の代わりに mbedtls（include/）を使う
+// HTTPS（OAuth のトークン取得・S3・ECS・Logs）。OpenSSL の代わりに mbedtls（include/）を使う
 #ifndef CPPHTTPLIB_OPENSSL_SUPPORT
 #define CPPHTTPLIB_OPENSSL_SUPPORT
 #endif
@@ -32,8 +32,7 @@
 #ifdef ENABLE_API_OBJECT
 #include "testsv_api_object.h"
 #endif
-#ifdef ENABLE_API_BATCH
-#include "testsv_api_batch.h"
+#ifdef ENABLE_API_WATCH
 #include "testsv_api_watch.h"
 #endif
 
@@ -87,8 +86,7 @@ int main()
 #ifdef ENABLE_API_OBJECT
     object::init_api_object(svr);
 #endif
-#ifdef ENABLE_API_BATCH
-    batch::init_api_batch(svr);
+#ifdef ENABLE_API_WATCH
     watch::init_api_watch(svr);
 #endif
 

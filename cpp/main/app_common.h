@@ -1,4 +1,4 @@
-// 両 API（auth / batch）で使う小物。Python 版は python/app_common.py
+// API（auth / watch など）で使う小物。Python 版は python/app_common.py
 #ifndef APP_COMMON_H_
 #define APP_COMMON_H_
 

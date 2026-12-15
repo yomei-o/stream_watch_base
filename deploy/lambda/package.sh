@@ -15,7 +15,7 @@ cp "$BUILD/lambda_server" "$BUILD/lambda-adapter" $T/cpp/
 cp "$ROOT/deploy/lambda/bootstrap_cpp" $T/cpp/bootstrap
 cp "$MYSQL" $T/cpp/lib/libmysqlclient.so
 cp -r "$ROOT/html" $T/cpp/html
-cp "$ROOT/spec/jobs.json" "$ROOT/spec/watchers.json" $T/cpp/spec/
+cp "$ROOT/spec/watchers.json" $T/cpp/spec/
 chmod 755 $T/cpp/bootstrap $T/cpp/lambda_server $T/cpp/lambda-adapter
 (cd $T/cpp && rm -f "$OUT/lambda_cpp.zip" && zip -qr "$OUT/lambda_cpp.zip" .)
 
@@ -27,12 +27,9 @@ cp "$ROOT"/python/*.py $T/py/app/
 cp "$BUILD/lambda-adapter" $T/py/
 cp "$ROOT/deploy/lambda/run_python.sh" $T/py/
 cp -r "$ROOT/html" $T/py/html
-cp "$ROOT/spec/jobs.json" "$ROOT/spec/watchers.json" $T/py/spec/
+cp "$ROOT/spec/watchers.json" $T/py/spec/
 chmod 755 $T/py/run_python.sh $T/py/lambda-adapter
 (cd $T/py && rm -f "$OUT/lambda_py.zip" && zip -qr "$OUT/lambda_py.zip" .)
 
-# Batch のワーカー（S3 Files の _app/ に置いて使う）
-mkdir -p "$OUT/app"
-cp "$BUILD/batch_worker" "$ROOT/batch/python/batch_worker.py" "$ROOT/spec/jobs.json" "$OUT/app/"
 rm -rf $T
 ls -la "$OUT"

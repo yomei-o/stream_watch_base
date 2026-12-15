@@ -16,8 +16,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "client"))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-from lbb_client import Client  # noqa: E402
-from test_e2e_local import check, expect_fail, make_company, make_user, start_server  # noqa: E402
+from swb_client import Client  # noqa: E402
+from helpers import check, expect_fail, make_company, make_user, start_server  # noqa: E402
 
 
 def wait_state(c, name, want, timeout):
@@ -38,6 +38,13 @@ def scenario(base, workdir):
     bob = make_user(root, base, "bob", co)
 
     expect_fail(lambda: Client(base).watch("list"), "not logged in")
+    expect_fail(lambda: Client(base).watch("config"), "not logged in")
+    cf = alice.config()
+    check(cf["user"] == "alice" and cf["company"] == {"id": co, "name": "会社A"} and cf["runner"] == "local", cf)
+    nobody = make_user(root, base, "nobody", "")
+    cf = nobody.config()   # 会社に入っていなくても答える（画面が案内を出す）
+    check(cf["user"] == "nobody" and cf["company"] is None, cf)
+    expect_fail(lambda: nobody.watch("list"), "not a member of any company")
     r = alice.watch("list")
     check(r["runner"] == "local", "runner %r" % r["runner"])
     names = [w["name"] for w in r["watchers"]]
@@ -99,7 +106,7 @@ def main():
                 json.dump(spec, f, ensure_ascii=False)
             os.environ.update({"WATCHERS_SPEC": sp, "WATCH_ROOT": ROOT, "PYTHON": sys.executable})
             os.environ.pop("ECS_CLUSTER", None)
-            p = start_server(srv, "unused", port, wd, a.build)
+            p = start_server(srv, port, wd, a.build)
             scenario("http://127.0.0.1:%d" % port, wd)
             print("PASS server=%s" % srv, flush=True)
         except Exception as e:

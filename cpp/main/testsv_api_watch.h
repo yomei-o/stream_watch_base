@@ -36,7 +36,9 @@
 
 #include "app_common.h"
 #include "aws_client.h"
-#include "testsv_api_batch.h"
+#include "database.h"
+#include "lambda_server.h"
+#include "testsv_api_common.h"
 
 namespace watch {
 
@@ -86,7 +88,7 @@ inline double now_sec()
 
 // ---- local: 子プロセス ----
 
-inline fs::path wdir(const std::string& name) { return batch::data_root() / "watch" / name; }
+inline fs::path wdir(const std::string& name) { return common::data_root() / "watch" / name; }
 
 inline long read_pid(const std::string& name)
 {
@@ -355,16 +357,27 @@ inline json status_of(const std::string& name, const json& spec, std::string& er
     return local_status(name, spec);
 }
 
+// 画面がログインした人と会社を知るため。会社に入っていない人にも答える（画面が案内を出す）
+inline json api_config(json& p, std::string auth)
+{
+    sql::connection& db = get_sql_connection();
+    common::Who w = common::who(db, auth, false);
+    if (!w.err.empty()) return common::fail(w.err);
+    json company = nullptr;
+    if (!w.company.empty()) company = {{"id", w.company}, {"name", w.company_name}};
+    return {{"status", "success"}, {"user", w.user}, {"runner", runner()}, {"company", company}};
+}
+
 inline json api_list(json& p, std::string auth)
 {
     sql::connection& db = get_sql_connection();
-    batch::Who w = batch::who(db, auth);
-    if (!w.err.empty()) return batch::fail(w.err);
+    common::Who w = common::who(db, auth);
+    if (!w.err.empty()) return common::fail(w.err);
     json out = json::array();
     for (auto& [name, spec] : watchers_spec()["watchers"].items()) {
         std::string err;
         json s = status_of(name, spec, err);
-        if (s.is_null()) return batch::fail(err);
+        if (s.is_null()) return common::fail(err);
         out.push_back(s);
     }
     return {{"status", "success"}, {"runner", runner()}, {"watchers", out}};
@@ -373,21 +386,21 @@ inline json api_list(json& p, std::string auth)
 inline json start_stop(json& p, const std::string& auth, bool start)
 {
     sql::connection& db = get_sql_connection();
-    batch::Who w = batch::who(db, auth);
-    if (!w.err.empty()) return batch::fail(w.err);
+    common::Who w = common::who(db, auth);
+    if (!w.err.empty()) return common::fail(w.err);
     std::string name;
     json spec;
-    if (!find_watcher(p, name, spec)) return batch::fail("no such watcher");
+    if (!find_watcher(p, name, spec)) return common::fail("no such watcher");
     std::string err;
     if (runner() == "ecs") {
         auto n = ecs_names(name);
-        if (!awsc::ecs_set_desired(n.cluster, n.service, start ? 1 : 0, err)) return batch::fail(err);
+        if (!awsc::ecs_set_desired(n.cluster, n.service, start ? 1 : 0, err)) return common::fail(err);
     } else {
         err = start ? local_start(name, spec) : local_stop(name);
-        if (!err.empty()) return batch::fail(err);
+        if (!err.empty()) return common::fail(err);
     }
     json s = status_of(name, spec, err);
-    if (s.is_null()) return batch::fail(err);
+    if (s.is_null()) return common::fail(err);
     fprintf(stderr, "watch: %s %s by %s\n", start ? "start" : "stop", name.c_str(), w.user.c_str());
     return {{"status", "success"}, {"watcher", s}};
 }
@@ -398,23 +411,23 @@ inline json api_stop(json& p, std::string auth) { return start_stop(p, auth, fal
 inline json api_log(json& p, std::string auth)
 {
     sql::connection& db = get_sql_connection();
-    batch::Who w = batch::who(db, auth);
-    if (!w.err.empty()) return batch::fail(w.err);
+    common::Who w = common::who(db, auth);
+    if (!w.err.empty()) return common::fail(w.err);
     std::string name;
     json spec;
-    if (!find_watcher(p, name, spec)) return batch::fail("no such watcher");
+    if (!find_watcher(p, name, spec)) return common::fail("no such watcher");
     int n = 30;
     if (p.contains("lines")) {
         const json& v = p["lines"];
         if (!v.is_number_integer() || v.get<long long>() < 1 || v.get<long long>() > 200)
-            return batch::fail("lines must be 1..200");
+            return common::fail("lines must be 1..200");
         n = (int)v.get<long long>();
     }
     std::vector<std::string> lines;
     if (runner() == "ecs") {
         std::string err;
         lines = awsc::logs_tail(ecs_names(name).log_group, n, err);
-        if (!err.empty()) return batch::fail(err);
+        if (!err.empty()) return common::fail(err);
     } else {
         lines = local_log(name, n);
     }
@@ -431,6 +444,7 @@ inline void init_api_watch(Server& svr)
 {
     fprintf(stderr, "watch: runner=%s\n", runner().c_str());
     watchers_spec();
+    WATCH_ROUTE("config", api_config);
     WATCH_ROUTE("list", api_list);
     WATCH_ROUTE("start", api_start);
     WATCH_ROUTE("stop", api_stop);

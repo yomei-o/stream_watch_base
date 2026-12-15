@@ -3,6 +3,7 @@
 両方とも同じ API・同じ fail message・同じ DATA_ROOT の置き方。片方だけ直さないこと。
 何を常駐させるかは spec/watchers.json（WATCHERS_SPEC で場所を変えられる）。
 
+POST /api/watch/v0/config {}              → {"user", "company": {"id", "name"} か null, "runner"}（会社に入っていなくても答える）
 POST /api/watch/v0/list   {}              → {"runner", "watchers": [状態, ...]}
 POST /api/watch/v0/start  {"name": 名前}  → {"watcher": 状態}
 POST /api/watch/v0/stop   {"name": 名前}  → {"watcher": 状態}
@@ -25,7 +26,7 @@ import time
 
 import app_common as app
 import aws_client as awsc
-from testsv_api_batch import _make, data_root, fail, who
+from testsv_api_common import data_root, fail, make, who
 from fastapi import APIRouter
 
 router = APIRouter()
@@ -225,6 +226,15 @@ def status_of(name, spec):
     return local_status(name, spec), ""
 
 
+def api_config(db, p, auth, req):
+    """画面がログインした人と会社を知るため。会社に入っていない人にも答える（画面が案内を出す）"""
+    w = who(db, auth, False)
+    if w.err:
+        return fail(w.err)
+    return {"status": "success", "user": w.user, "runner": runner(),
+            "company": {"id": w.company, "name": w.company_name} if w.company else None}
+
+
 def api_list(db, p, auth, req):
     w = who(db, auth)
     if w.err:
@@ -288,8 +298,8 @@ def api_log(db, p, auth, req):
     return {"status": "success", "lines": lines}
 
 
-for _name, _fn in [("list", api_list), ("start", api_start), ("stop", api_stop), ("log", api_log)]:
-    router.add_api_route("/watch/v0/" + _name, _make(_fn), methods=["POST"])
+for _name, _fn in [("config", api_config), ("list", api_list), ("start", api_start), ("stop", api_stop), ("log", api_log)]:
+    router.add_api_route("/watch/v0/" + _name, make(_fn), methods=["POST"])
 
 print("watch: runner=%s" % runner(), file=sys.stderr)
 watchers_spec()

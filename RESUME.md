@@ -46,9 +46,16 @@
 ## ソースは lambda_batch_base から丸ごとコピー（2026-12-15）
 
 lambda_batch_base とはソースを完全に分ける方針（ユーザーの判断）。lambda_batch_base の c3eb379 の全部
-（サーバ、画面、テスト、deploy、Batch のデモの車番・3D マップ）をコピーした。元の README / RESUME は
-`docs/base_README.md` / `docs/base_RESUME.md`。**コピーしただけで、ここでのビルドとテストはまだ**。
-要らない Batch のデモを消すかどうかは、作りながら決める。
+（サーバ、画面、テスト、deploy、Batch のデモの車番・3D マップ）をコピーした。
+
+**Batch の部分は 2026-12-15 に消した**（ユーザーの判断）: アップロードとジョブの API（testsv_api_batch）、
+車番認識・3D マップのデモと画面、Batch のワーカー、jobs.json、deploy/batch、gradio の画面、それらのテスト、
+コピーしてきた docs（aws_setup / base_README / base_RESUME。lambda_batch_base 側に残っている）。
+Batch のファイルに入っていた共通の部品（ログインした人と会社 `who()`、`fail`、`data_root`、受け口 `make`）は
+`testsv_api_common.{h,py}` に、Python の OAuth の表は `model_oauth.py` に移した。画面の共通部品は
+`html/app/app.js`（LBB.loginPage / mainPage / api）、クライアントは `client/swb_client.{py,hpp}`（login・config・watch）。
+画面がログインした人と会社を知るのは `/api/watch/v0/config`（会社に入っていない人にも答える）。
+aws_client の S3 は残した（コンテナが起動時にプログラムを S3 から取るのに使う予定）。
 
 ## AWS から YouTube は引けない（2026-12-15 に確認）
 
@@ -69,10 +76,11 @@ YouTube はデータセンター（AWS）の IP を止めている。cookie を�
 * runner: `ECS_CLUSTER` があれば ECS のサービス `ECS_SERVICE_PREFIX`+名前 の desiredCount を 1/0、ログは
   CloudWatch Logs `LOG_GROUP_PREFIX`+名前。無ければローカルの子プロセス（`DATA_ROOT/watch/<名前>/` に pid・state.json・log.txt。
   停止は POSIX は SIGTERM、Windows は TerminateProcess）
-* 画面: `html/watch/login.html`（20 行）と `index.html`。ログインや会社は lambda_batch_base の部品（`LBB.loginPage` /
-  `LBB.mainPage`）をそのまま使う
+* 画面: `html/watch/login.html`（20 行）と `index.html`。ログインや会社は共通部品 `html/app/app.js`（`LBB.loginPage` /
+  `LBB.mainPage`）。トップ `html/index.html` は常駐の操作と管理者へのリンク
 * テスト: `tests/test_watch.py`（C++ / Python の両方で起動→ログ→二重起動しない→停止→すぐ落ちるもの→失敗系）。
-  コピーしてきた test_e2e_local / test_projects / test_oauth_mock / test_apps_ui もこのリポで全部通った
+  ほかに test_oauth_mock / test_html_oauth / test_html_company / test_adapter / test_sigv4（引数に sigv4_cli）。
+  共通の小物は `tests/helpers.py`。Batch を消したあと全部 C++・Python とも PASS
 * ビルド: `sh tools/build_lowpri.sh [ターゲット]`（優先度を下げて VS 2022 で）
 * 中身は試し用の計算（`demo/compute/compute_worker.py`: 円周率の桁と素数、10 秒おきにログ。SIGTERM で終わる）
 

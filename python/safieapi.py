@@ -21,7 +21,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 import aws_client
-import model_batch
+import model_oauth
 import model_session
 import model_user
 from app_common import env, now_str, random_hex, utc_str
@@ -34,8 +34,8 @@ PROVIDER = "safie"
 STATE_EXPIRE_SEC = 600
 TICKET_EXPIRE_SEC = 300
 
-model_batch.Base.metadata.create_all(bind=engine, tables=[model_batch.OauthState.__table__,
-                                                          model_batch.OauthToken.__table__])
+model_oauth.Base.metadata.create_all(bind=engine, tables=[model_oauth.OauthState.__table__,
+                                                          model_oauth.OauthToken.__table__])
 
 
 def client_id():
@@ -125,7 +125,7 @@ def ensure_user(db: Session, email: str):
 
 
 def save_provider_token(db: Session, user, at, rt, expires_in):
-    T = model_batch.OauthToken
+    T = model_oauth.OauthToken
     db.query(T).filter(T.user == user, T.provider == PROVIDER).delete()
     db.add(T(user=user, provider=PROVIDER, access_token=at, refresh_token=rt,
              expire=utc_str(time.time() + expires_in), updated_at=now_str()))
@@ -149,7 +149,7 @@ def authorize(request: Request, db: Session = Depends(get_db)):
     if ticket and not valid_ticket(ticket):
         return redirect_error("bad ticket")
     state = random_hex(16)
-    S = model_batch.OauthState
+    S = model_oauth.OauthState
     try:
         db.query(S).filter(S.expire < now_str()).delete()
         db.add(S(state=state, ret=ret, ticket=ticket, expire=utc_str(time.time() + STATE_EXPIRE_SEC)))
@@ -168,7 +168,7 @@ def callback(request: Request, db: Session = Depends(get_db)):
     code = request.query_params.get("code", "")
     if not state or not code:
         return redirect_error(request.query_params.get("error") or "missing code or state")
-    S = model_batch.OauthState
+    S = model_oauth.OauthState
     row = (db.query(S).filter(S.state == state, S.expire >= now_str(), S.skey.is_(None)).first())
     if row is None:
         return redirect_error("invalid or expired state")
@@ -239,7 +239,7 @@ async def api_ticket(request: Request):
         return res
     db = SessionLocal()
     try:
-        S = model_batch.OauthState
+        S = model_oauth.OauthState
         row = db.query(S).filter(S.ticket == ticket, S.expire >= now_str(), S.skey.isnot(None)).first()
         if row is None:
             res["message"] = "pending"

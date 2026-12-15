@@ -1,4 +1,4 @@
-"""両 API（auth / batch）で使う小物。C++ 版は cpp/main/app_common.h"""
+"""API（auth / watch など）で使う小物。C++ 版は cpp/main/app_common.h"""
 import base64
 import datetime
 import hashlib

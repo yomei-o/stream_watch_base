@@ -1,6 +1,6 @@
 """画面の「Safieアカウントでログイン」ボタンを、本物のブラウザ（Playwright の Chromium）で押すテスト。
 認可サーバは test_oauth_mock.py の偽物。C++ / Python の両サーバで
-api_user.html / api_object.html / batch.html を試す。
+api_user.html / api_object.html / watch/login.html を試す。
 
     pip install playwright && python -m playwright install chromium
     python tests/test_html_oauth.py
@@ -18,17 +18,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from playwright.sync_api import sync_playwright  # noqa: E402
 
-from test_e2e_local import check, wait_up  # noqa: E402
+from helpers import check, wait_up  # noqa: E402
 from test_oauth_mock import EMAIL, MOCK_PORT, Mock  # noqa: E402
 
 
 def start(kind, port, wd):
     env = dict(os.environ)
-    for k in ("S3_BUCKET", "BATCH_JOB_QUEUE", "DATABASE_URL", "RDS_PROXY_HOST", "REDIRECT_URI"):
+    for k in ("S3_BUCKET", "ECS_CLUSTER", "DATABASE_URL", "RDS_PROXY_HOST", "REDIRECT_URI"):
         env.pop(k, None)
     m = "http://127.0.0.1:%d" % MOCK_PORT
     env.update({"ADMIN_PASSWORD": "adminpw", "PORT": str(port), "HTML_DIR": os.path.join(ROOT, "html"),
-                "JOBS_SPEC": os.path.join(ROOT, "spec", "jobs.json"), "PYTHONUTF8": "1",
+                "WATCHERS_SPEC": os.path.join(ROOT, "spec", "watchers.json"), "PYTHONUTF8": "1",
                 "SAFIE_CLIENT_ID": "cid", "SAFIE_CLIENT_SECRET": "sec",
                 "SAFIE_AUTHORIZE_URL": m + "/authorize", "SAFIE_TOKEN_URL": m + "/token",
                 "SAFIE_USER_INFO_URL": m + "/userinfo"})
@@ -41,7 +41,7 @@ def start(kind, port, wd):
 
 
 def token_works(page, base, tok):
-    r = page.request.post(base + "/api/batch/v0/config", data="{}",
+    r = page.request.post(base + "/api/watch/v0/config", data="{}",
                           headers={"Authorization": "Bearer " + tok, "Content-Type": "application/json"})
     return r.json().get("status") == "success"
 
@@ -70,16 +70,15 @@ def run(kind, port, browser):
 
     ctx = browser.new_context()
     page = ctx.new_page()
-    page.goto(base + "/html/batch.html")
+    page.goto(base + "/html/watch/login.html")
     page.click("#btnOauth")
-    page.wait_for_url("**/html/batch.html", timeout=15000)
-    page.wait_for_selector("#main", state="visible", timeout=15000)
+    page.wait_for_url("**/html/watch/index.html", timeout=15000)
+    page.wait_for_selector("#who:not(:empty)", timeout=15000)
     check(page.inner_text("#who") == EMAIL, page.inner_text("#who"))
-    check("storage=local" in page.inner_text("#cfg"), page.inner_text("#cfg"))
-    # 会社に入っていない OAuth ユーザにはアップロード画面ではなく案内を出す
+    # 会社に入っていない OAuth ユーザには操作の画面ではなく案内を出す
     check(page.is_visible("#noCompany") and not page.is_visible("#work"), "no-company message")
     ctx.close()
-    print("  PASS", kind, "batch", flush=True)
+    print("  PASS", kind, "watch", flush=True)
 
 
 def main():

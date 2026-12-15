@@ -1,4 +1,4 @@
-"""S3（マルチパートアップロード・presigned URL）と AWS Batch を SDK なしで呼ぶ。
+"""S3（マルチパートアップロード・presigned URL）、ECS、CloudWatch Logs を SDK なしで呼ぶ。
 
 C++ 版は cpp/main/aws_client.h（同じ関数名・同じ戻り値）。署名は aws_sigv4.py。
 環境変数: AWS_REGION, S3_BUCKET, AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN,
@@ -155,63 +155,6 @@ def s3_delete(key):
     r = s3_call("DELETE", key, [])
     if not r.ok or r.status not in (200, 204):
         return False, s3_error(r)
-    return True, ""
-
-
-# ---- AWS Batch（REST + JSON） ----
-
-def batch_call(path: str, body: dict) -> HttpResult:
-    host = env("BATCH_ENDPOINT_HOST", "batch.%s.amazonaws.com" % region())
-    # nlohmann::json の dump() と同じ並び（キー順）・区切りにしておく
-    b = json.dumps(body, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
-    creds = sv.Credentials.from_env()
-    if not creds.valid():
-        r = HttpResult()
-        r.error = "AWS credentials are not set"
-        return r
-    h = sv.sign_headers("POST", host, path, [], {"Content-Type": "application/json"}, b, region(), "batch", creds)
-    return send("https", host, "POST", path, h, b)
-
-
-def batch_error(r: HttpResult) -> str:
-    if not r.ok:
-        return r.error
-    try:
-        j = json.loads(r.body)
-        return "Batch HTTP %d %s" % (r.status, j.get("message", j.get("Message", "")))
-    except Exception:
-        return "Batch HTTP %d" % r.status
-
-
-def batch_submit(name, queue, definition, parameters):
-    """(jobId, err)"""
-    r = batch_call("/v1/submitjob", {"jobName": name, "jobQueue": queue, "jobDefinition": definition,
-                                     "parameters": parameters})
-    if not r.ok or r.status != 200:
-        return "", batch_error(r)
-    try:
-        return json.loads(r.body).get("jobId", ""), ""
-    except Exception:
-        return "", "bad SubmitJob response"
-
-
-def batch_describe(job_id):
-    """({status, statusReason} or None, err)"""
-    r = batch_call("/v1/describejobs", {"jobs": [job_id]})
-    if not r.ok or r.status != 200:
-        return None, batch_error(r)
-    try:
-        for x in json.loads(r.body).get("jobs", []):
-            return {"status": x.get("status", ""), "statusReason": x.get("statusReason", "")}, ""
-    except Exception:
-        pass
-    return None, ""
-
-
-def batch_terminate(job_id, reason):
-    r = batch_call("/v1/terminatejob", {"jobId": job_id, "reason": reason})
-    if not r.ok or r.status != 200:
-        return False, batch_error(r)
     return True, ""
 
 
