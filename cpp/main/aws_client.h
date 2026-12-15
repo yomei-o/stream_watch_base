@@ -277,77 +277,94 @@ inline std::string json11_error(const std::string& name, const HttpResult& r)
 
 static const char* const ECS_TARGET = "AmazonEC2ContainerServiceV20141113.";
 
-struct EcsService {
-    bool found = false;
-    int desired = 0, running = 0, pending = 0;
-    std::string event;
-    double event_time = 0;
-};
-
-inline EcsService ecs_describe_service(const std::string& cluster, const std::string& service, std::string& err)
+inline bool ecs_call(const std::string& op, const json& body, json& out, std::string& err)
 {
-    EcsService o;
-    auto r = json11_call("ecs", std::string(ECS_TARGET) + "DescribeServices",
-                         {{"cluster", cluster}, {"services", {service}}});
+    auto r = json11_call("ecs", std::string(ECS_TARGET) + op, body);
     if (!r.ok || r.status != 200) {
-        err = json11_error("ECS", r);
-        return o;
+        err = json11_error("ECS " + op, r);
+        return false;
     }
     try {
-        json j = json::parse(r.body);
-        for (auto& s : j.value("services", json::array())) {
-            o.found = true;
-            o.desired = s.value("desiredCount", 0);
-            o.running = s.value("runningCount", 0);
-            o.pending = s.value("pendingCount", 0);
-            auto ev = s.value("events", json::array());
-            if (!ev.empty()) {
-                o.event = ev[0].value("message", "");
-                if (ev[0].contains("createdAt") && ev[0]["createdAt"].is_number())
-                    o.event_time = ev[0]["createdAt"].get<double>();
-            }
-            return o;
-        }
+        out = json::parse(r.body);
     } catch (...) {
-    }
-    err = "no such service: " + service;
-    return o;
-}
-
-inline bool ecs_set_desired(const std::string& cluster, const std::string& service, int count, std::string& err)
-{
-    auto r = json11_call("ecs", std::string(ECS_TARGET) + "UpdateService",
-                         {{"cluster", cluster}, {"service", service}, {"desiredCount", count}});
-    if (!r.ok || r.status != 200) {
-        err = json11_error("ECS", r);
+        err = "bad ECS " + op + " response";
         return false;
     }
     return true;
 }
 
-// 最新のストリームの最後の lines 行。グループやストリームが無ければ空
-inline std::vector<std::string> logs_tail(const std::string& group, int lines, std::string& err)
+// Fargate のタスクを 1 つ立てる。environment はコンテナの環境変数に足す。task ARN を返す（失敗は空、err）
+inline std::string ecs_run_task(const std::string& cluster, const std::string& task_definition,
+                                const std::string& container, const std::string& started_by,
+                                const std::map<std::string, std::string>& environment,
+                                const std::vector<std::string>& subnets, const std::vector<std::string>& security_groups,
+                                bool public_ip, std::string& err)
+{
+    json envs = json::array();
+    for (auto& [k, v] : environment) envs.push_back({{"name", k}, {"value", v}});
+    json body = {{"cluster", cluster}, {"taskDefinition", task_definition}, {"launchType", "FARGATE"}, {"count", 1},
+                 {"startedBy", started_by},
+                 {"networkConfiguration", {{"awsvpcConfiguration", {{"subnets", subnets},
+                                                                    {"securityGroups", security_groups},
+                                                                    {"assignPublicIp", public_ip ? "ENABLED" : "DISABLED"}}}}},
+                 {"overrides", {{"containerOverrides", json::array({{{"name", container}, {"environment", envs}}})}}}};
+    json j;
+    if (!ecs_call("RunTask", body, j, err)) return "";
+    auto tasks = j.value("tasks", json::array());
+    if (!tasks.empty() && tasks[0].value("taskArn", "") != "") return tasks[0]["taskArn"];
+    auto fs = j.value("failures", json::array());
+    json f = fs.empty() ? json::object() : fs[0];
+    std::string detail = f.contains("detail") && f["detail"].is_string() ? f["detail"].get<std::string>() : "";
+    err = "RunTask failed: " + f.value("reason", "") + " " + detail;
+    return "";
+}
+
+inline bool ecs_stop_task(const std::string& cluster, const std::string& task, const std::string& reason, std::string& err)
+{
+    json j;
+    return ecs_call("StopTask", {{"cluster", cluster}, {"task", task}, {"reason", reason}}, j, err);
+}
+
+struct EcsTask {
+    std::string last, desired, reason;
+    bool has_exit = false;
+    int exit_code = 0;
+    double stopped_at = 0;  // epoch 秒（無ければ 0）
+};
+
+// ARN → 状態（見つからないものは入らない）
+inline bool ecs_describe_tasks(const std::string& cluster, const std::vector<std::string>& tasks,
+                               std::map<std::string, EcsTask>& out, std::string& err)
+{
+    for (size_t i = 0; i < tasks.size(); i += 100) {
+        std::vector<std::string> part(tasks.begin() + i, tasks.begin() + std::min(tasks.size(), i + 100));
+        json j;
+        if (!ecs_call("DescribeTasks", {{"cluster", cluster}, {"tasks", part}}, j, err)) return false;
+        for (auto& t : j.value("tasks", json::array())) {
+            EcsTask o;
+            o.last = t.value("lastStatus", "");
+            o.desired = t.value("desiredStatus", "");
+            if (t.contains("stoppedReason") && t["stoppedReason"].is_string()) o.reason = t["stoppedReason"];
+            auto cs = t.value("containers", json::array());
+            if (!cs.empty() && cs[0].contains("exitCode") && cs[0]["exitCode"].is_number_integer()) {
+                o.has_exit = true;
+                o.exit_code = cs[0]["exitCode"];
+            }
+            if (t.contains("stoppedAt") && t["stoppedAt"].is_number()) o.stopped_at = t["stoppedAt"].get<double>();
+            out[t.value("taskArn", "")] = o;
+        }
+    }
+    return true;
+}
+
+// ストリームの最後の lines 行。グループやストリームがまだ無ければ空
+inline std::vector<std::string> logs_get(const std::string& group, const std::string& stream, int lines, std::string& err)
 {
     std::vector<std::string> out;
-    auto r = json11_call("logs", "Logs_20140328.DescribeLogStreams",
-                         {{"logGroupName", group}, {"orderBy", "LastEventTime"}, {"descending", true}, {"limit", 1}});
+    auto r = json11_call("logs", "Logs_20140328.GetLogEvents",
+                         {{"logGroupName", group}, {"logStreamName", stream}, {"limit", lines}, {"startFromHead", false}});
     if (!r.ok || r.status != 200) {
         if (r.ok && r.body.find("ResourceNotFoundException") != std::string::npos) return out;
-        err = json11_error("Logs", r);
-        return out;
-    }
-    std::string stream;
-    try {
-        auto st = json::parse(r.body).value("logStreams", json::array());
-        if (st.empty()) return out;
-        stream = st[0].value("logStreamName", "");
-    } catch (...) {
-        err = "bad DescribeLogStreams response";
-        return out;
-    }
-    r = json11_call("logs", "Logs_20140328.GetLogEvents",
-                    {{"logGroupName", group}, {"logStreamName", stream}, {"limit", lines}, {"startFromHead", false}});
-    if (!r.ok || r.status != 200) {
         err = json11_error("Logs", r);
         return out;
     }

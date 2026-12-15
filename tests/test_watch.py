@@ -2,8 +2,8 @@
 
     python tests/test_watch.py [--build build/Release] [--only cpp]
 
-一覧 → 起動（計算のコンテナと同じスクリプト）→ ログに進み具合が出る → 二重起動しない → 停止 → 止まる →
-すぐ落ちるもの → 失敗系。サーバはこのスクリプトが起動して、終わったら自分で止める（起動したプロセスだけ）。
+プロジェクトを 2 つ作って同時に起動（計算のコンテナと同じスクリプト）→ それぞれのログ → 二重起動しない →
+片方だけ停止 → 名前の変更 → 動いているものを削除 → すぐ落ちる／あとで落ちる（crashed）→ ほかの会社から見えない → 失敗系。サーバはこのスクリプトが起動して、終わったら自分で止める（起動したプロセスだけ）。
 """
 import argparse
 import json
@@ -20,70 +20,123 @@ from swb_client import Client  # noqa: E402
 from helpers import check, expect_fail, make_company, make_user, start_server  # noqa: E402
 
 
-def wait_state(c, name, want, timeout):
+def find(c, pid):
+    return [x for x in c.watch("project_list")["projects"] if x["project_id"] == pid][0]
+
+
+def wait_state(c, pid, want, timeout):
     t0 = time.time()
     while time.time() - t0 < timeout:
-        w = [x for x in c.watch("list")["watchers"] if x["name"] == name][0]
+        w = find(c, pid)
         if w["state"] == want:
             return w
         time.sleep(0.5)
-    raise AssertionError("%s did not become %s (last %r)" % (name, want, w))
+    raise AssertionError("%s did not become %s (last %r)" % (pid, want, w))
+
+
+def wait_log(c, pid, word, timeout=20):
+    t0, lines = time.time(), []
+    while time.time() - t0 < timeout:
+        lines = c.watch("log", project_id=pid)["lines"]
+        if any(word in x for x in lines):
+            return lines
+        time.sleep(1)
+    raise AssertionError("%r not in log %r" % (word, lines[-3:]))
 
 
 def scenario(base, workdir):
     root = Client(base)
     root.login("root", "adminpw")
     co = make_company(root, "会社A")
+    co2 = make_company(root, "会社B")
     alice = make_user(root, base, "alice", co)
     bob = make_user(root, base, "bob", co)
+    carol = make_user(root, base, "carol", co2)
 
-    expect_fail(lambda: Client(base).watch("list"), "not logged in")
+    expect_fail(lambda: Client(base).watch("project_list"), "not logged in")
     expect_fail(lambda: Client(base).watch("config"), "not logged in")
     cf = alice.config()
     check(cf["user"] == "alice" and cf["company"] == {"id": co, "name": "会社A"} and cf["runner"] == "local", cf)
+    check([t["type"] for t in cf["types"]] == ["compute", "crash", "die"] and
+          cf["types"][0]["title"] == "計算（円周率と素数）", cf["types"])
     nobody = make_user(root, base, "nobody", "")
     cf = nobody.config()   # 会社に入っていなくても答える（画面が案内を出す）
     check(cf["user"] == "nobody" and cf["company"] is None, cf)
-    expect_fail(lambda: nobody.watch("list"), "not a member of any company")
-    r = alice.watch("list")
-    check(r["runner"] == "local", "runner %r" % r["runner"])
-    names = [w["name"] for w in r["watchers"]]
-    check(names == ["compute", "crash"], "names %r" % names)
-    w = r["watchers"][0]
-    check(w["state"] == "stopped" and w["running"] == 0 and w["title"] == "計算（円周率と素数）", "first %r" % w)
+    expect_fail(lambda: nobody.watch("project_list"), "not a member of any company")
 
-    # 起動 → ログに進み具合
-    w = alice.watch("start", name="compute")["watcher"]
-    check(w["state"] == "running" and w["running"] == 1 and w["desired"] == 1, "after start %r" % w)
-    pid1 = open(os.path.join(workdir, "data", "watch", "compute", "pid")).read()
-    t0, lines = time.time(), []
-    while time.time() - t0 < 20 and not any("pi:" in x for x in lines):
-        time.sleep(1)
-        lines = bob.watch("log", name="compute")["lines"]   # 同じ会社の別の人も見られる
-    check(lines and lines[0].startswith("start:"), "log head %r" % lines[:2])
-    check(any("pi:" in x and "3.14159" in x for x in lines), "progress in log %r" % lines[-2:])
-    check(len(alice.watch("log", name="compute", lines=1)["lines"]) == 1, "lines=1")
-    # 二重に起動しない
-    alice.watch("start", name="compute")
-    check(open(os.path.join(workdir, "data", "watch", "compute", "pid")).read() == pid1, "same process")
+    # プロジェクトを 2 つ作る（同じ種類）
+    check(alice.watch("project_list")["projects"] == [], "empty")
+    p1 = alice.watch("project_create", name="計算1", type="compute")["project_id"]
+    p2 = bob.watch("project_create", name=" 計算2 ", type="compute")["project_id"]
+    ps = alice.watch("project_list")["projects"]
+    check([x["project_id"] for x in ps] == [p2, p1], "order %r" % ps)   # 新しい順
+    check(ps[0]["name"] == "計算2" and ps[0]["user"] == "bob" and ps[0]["type"] == "compute"
+          and ps[0]["title"] == "計算（円周率と素数）" and ps[0]["state"] == "stopped" and ps[0]["desired"] == 0
+          and ps[0]["running"] == 0, ps[0])
+    check(carol.watch("project_list")["projects"] == [], "other company sees nothing")
+    expect_fail(lambda: carol.watch("start", project_id=p1), "no such project")
+    expect_fail(lambda: carol.watch("log", project_id=p1), "no such project")
 
-    # 停止
-    w = bob.watch("stop", name="compute")["watcher"]
+    # 2 つとも起動 → それぞれのログに自分の名前と進み具合
+    w = alice.watch("start", project_id=p1)["project"]
+    check(w["state"] == "running" and w["running"] == 1 and w["desired"] == 1 and w["project_id"] == p1, "start %r" % w)
+    bob.watch("start", project_id=p2)
+    l1 = wait_log(bob, p1, "pi:")
+    l2 = wait_log(alice, p2, "pi:")
+    check(l1[0].startswith("start:") and ("project 計算1 " + p1) in l1[0], "log1 head %r" % l1[:1])
+    check(("project 計算2 " + p2) in l2[0] and not any("計算1" in x for x in l2), "log2 %r" % l2[:1])
+    check(any("3.14159" in x for x in l1), "pi in log")
+    check(len(alice.watch("log", project_id=p1, lines=1)["lines"]) == 1, "lines=1")
+    # 二重に起動しない（同じプロセス）
+    ev = find(alice, p1)["event"]
+    alice.watch("start", project_id=p1)
+    check(find(alice, p1)["event"] == ev and find(alice, p1)["running"] == 1, "same process")
+
+    # 片方だけ止める
+    w = bob.watch("stop", project_id=p1)["project"]
     check(w["desired"] == 0 and w["state"] in ("stopping", "stopped"), "after stop %r" % w)
-    w = wait_state(alice, "compute", "stopped", 15)
-    check(w["running"] == 0, "stopped %r" % w)
-    alice.watch("stop", name="compute")   # 止まっているものを止めても失敗しない
+    check(wait_state(alice, p1, "stopped", 15)["running"] == 0, "p1 stopped")
+    check(find(alice, p2)["state"] == "running", "p2 still running")
+    alice.watch("stop", project_id=p1)   # 止まっているものを止めても失敗しない
 
-    # すぐ落ちるもの
-    expect_fail(lambda: alice.watch("start", name="crash"), "exited right after start")
-    check(wait_state(alice, "crash", "stopped", 5)["desired"] == 0, "crash is stopped")
+    # 名前の変更
+    alice.watch("project_rename", project_id=p1, name="計算いち")
+    check(find(alice, p1)["name"] == "計算いち", "rename")
+    expect_fail(lambda: alice.watch("project_rename", project_id=p1, name="  "), "bad name")
+    expect_fail(lambda: alice.watch("project_rename", project_id=p1, name="a\nb"), "bad name")
+    expect_fail(lambda: alice.watch("project_rename", project_id=p1, name="x" * 101), "bad name")
+
+    # 動いているものを消す → 止まって一覧から消える
+    alice.watch("project_delete", project_id=p2)
+    check([x["project_id"] for x in alice.watch("project_list")["projects"]] == [p1], "deleted")
+    expect_fail(lambda: alice.watch("start", project_id=p2), "no such project")
+    t0 = time.time()
+    while os.path.exists(os.path.join(workdir, "data", "watch", p2)) and time.time() - t0 < 5:
+        time.sleep(0.5)
+    check(not os.path.exists(os.path.join(workdir, "data", "watch", p2)), "dir removed")
+
+    # すぐ落ちるもの → 起動できない。少しして落ちるもの → crashed
+    pc = alice.watch("project_create", name="落ちる", type="crash")["project_id"]
+    expect_fail(lambda: alice.watch("start", project_id=pc), "exited right after start (code 3)")
+    w = find(alice, pc)
+    check(w["state"] == "stopped" and w["desired"] == 0 and "exited right after start" in w["event"], "crash %r" % w)
+    pd = alice.watch("project_create", name="あとで落ちる", type="die")["project_id"]
+    alice.watch("start", project_id=pd)
+    w = wait_state(alice, pd, "crashed", 15)
+    check(w["desired"] == 1 and w["running"] == 0, "crashed %r" % w)
+    alice.watch("stop", project_id=pd)
+    check(find(alice, pd)["state"] == "stopped", "crashed then stopped")
 
     # 失敗系
-    expect_fail(lambda: alice.watch("start", name="nothing"), "no such watcher")
-    expect_fail(lambda: alice.watch("start"), "no such watcher")
-    expect_fail(lambda: alice.watch("log", name="compute", lines=0), "lines must be 1..200")
-    expect_fail(lambda: alice.watch("log", name="compute", lines=201), "lines must be 1..200")
-    expect_fail(lambda: alice.watch("log", name="compute", lines="5"), "lines must be 1..200")
+    expect_fail(lambda: alice.watch("project_create", name="x", type="nothing"), "bad type")
+    expect_fail(lambda: alice.watch("project_create", name="x"), "bad type")
+    expect_fail(lambda: alice.watch("project_create", type="compute"), "bad name")
+    expect_fail(lambda: alice.watch("start"), "project_id is required")
+    expect_fail(lambda: alice.watch("start", project_id="xyz"), "project_id is required")
+    expect_fail(lambda: alice.watch("stop", project_id="0" * 32), "no such project")
+    expect_fail(lambda: alice.watch("log", project_id=p1, lines=0), "lines must be 1..200")
+    expect_fail(lambda: alice.watch("log", project_id=p1, lines=201), "lines must be 1..200")
+    expect_fail(lambda: alice.watch("log", project_id=p1, lines="5"), "lines must be 1..200")
 
 
 def main():
@@ -101,6 +154,8 @@ def main():
             with open(os.path.join(ROOT, "spec", "watchers.json"), encoding="utf-8") as f:
                 spec = json.load(f)
             spec["watchers"]["crash"] = {"title": "すぐ落ちる", "local": ["{python}", "-c", "import sys; sys.exit(3)"]}
+            spec["watchers"]["die"] = {"title": "あとで落ちる",
+                                       "local": ["{python}", "-c", "import sys, time; time.sleep(4); sys.exit(2)"]}
             sp = os.path.join(wd, "watchers.json")
             with open(sp, "w", encoding="utf-8") as f:
                 json.dump(spec, f, ensure_ascii=False)

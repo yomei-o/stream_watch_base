@@ -1,6 +1,6 @@
 """常駐コンテナの試し用: 円周率の桁と素数をひたすら計算して、10 秒おきに進み具合をログ（標準出力）に出す。
-止めるまで動き続ける（ECS のサービスで desiredCount を 0 にすると SIGTERM で終わる）。"""
-import signal, sys, time
+止めるまで動き続ける（ECS のタスクを止めると SIGTERM で終わる）。"""
+import os, signal, sys, time
 
 stop = False
 def on_term(*_):
@@ -29,7 +29,9 @@ def is_prime(n):
 t0 = time.time(); last = t0
 digits = pi_digits(); pi = ""; nd = 0
 cand, nprimes, last_prime = 1, 0, 0
-print("start: pi digits and primes", flush=True)
+# サーバ（watch API）が PROJECT_ID と PROJECT_NAME を渡す
+print("start: pi digits and primes (project %s %s)" % (os.environ.get("PROJECT_NAME", "-"), os.environ.get("PROJECT_ID", "-")),
+      flush=True)
 while not stop:
     for _ in range(20):
         d = next(digits); nd += 1

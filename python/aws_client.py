@@ -187,47 +187,66 @@ def json11_error(name: str, r: HttpResult) -> str:
 ECS = "AmazonEC2ContainerServiceV20141113."
 
 
-def ecs_describe_service(cluster, service):
-    """({desired, running, pending, event, event_time} or None, err)"""
-    r = json11_call("ecs", ECS + "DescribeServices", {"cluster": cluster, "services": [service]})
+def _ecs(op, body):
+    r = json11_call("ecs", ECS + op, body)
     if not r.ok or r.status != 200:
-        return None, json11_error("ECS", r)
+        return None, json11_error("ECS " + op, r)
     try:
-        for s in json.loads(r.body).get("services", []):
-            ev = (s.get("events") or [{}])[0]
-            return {"desired": int(s.get("desiredCount", 0)), "running": int(s.get("runningCount", 0)),
-                    "pending": int(s.get("pendingCount", 0)), "event": ev.get("message", ""),
-                    "event_time": float(ev.get("createdAt", 0) or 0)}, ""
+        return json.loads(r.body), ""
     except Exception:
-        pass
-    return None, "no such service: " + service
+        return None, "bad ECS %s response" % op
 
 
-def ecs_set_desired(cluster, service, count):
-    r = json11_call("ecs", ECS + "UpdateService", {"cluster": cluster, "service": service, "desiredCount": int(count)})
-    if not r.ok or r.status != 200:
-        return False, json11_error("ECS", r)
-    return True, ""
+def ecs_run_task(cluster, task_definition, container, started_by, environment, subnets, security_groups,
+                 public_ip=False):
+    """Fargate のタスクを 1 つ立てる。environment は {名前: 値}（コンテナの環境変数に足す）。(task ARN, err)"""
+    body = {"cluster": cluster, "taskDefinition": task_definition, "launchType": "FARGATE", "count": 1,
+            "startedBy": started_by,
+            "networkConfiguration": {"awsvpcConfiguration": {
+                "subnets": list(subnets), "securityGroups": list(security_groups),
+                "assignPublicIp": "ENABLED" if public_ip else "DISABLED"}},
+            "overrides": {"containerOverrides": [{"name": container, "environment": [
+                {"name": k, "value": v} for k, v in sorted(environment.items())]}]}}
+    j, err = _ecs("RunTask", body)
+    if j is None:
+        return "", err
+    tasks = j.get("tasks") or []
+    if tasks and tasks[0].get("taskArn"):
+        return tasks[0]["taskArn"], ""
+    f = (j.get("failures") or [{}])[0]
+    return "", "RunTask failed: %s %s" % (f.get("reason", ""), f.get("detail", "") or "")
 
 
-def logs_tail(group, lines):
-    """最新のストリームの最後の lines 行。(list, err)。グループやストリームが無ければ空"""
-    r = json11_call("logs", "Logs_20140328.DescribeLogStreams",
-                    {"logGroupName": group, "orderBy": "LastEventTime", "descending": True, "limit": 1})
+def ecs_stop_task(cluster, task, reason):
+    j, err = _ecs("StopTask", {"cluster": cluster, "task": task, "reason": reason})
+    return (j is not None), err
+
+
+def ecs_describe_tasks(cluster, tasks):
+    """{ARN: {last, desired, reason, exit_code, stopped_at}}（見つからないものは入らない）, err。
+    exit_code は無ければ None、stopped_at は epoch 秒（無ければ 0）"""
+    out = {}
+    tasks = list(tasks)
+    for i in range(0, len(tasks), 100):
+        j, err = _ecs("DescribeTasks", {"cluster": cluster, "tasks": tasks[i:i + 100]})
+        if j is None:
+            return {}, err
+        for t in j.get("tasks", []):
+            cs = t.get("containers") or [{}]
+            out[t.get("taskArn", "")] = {"last": t.get("lastStatus", ""), "desired": t.get("desiredStatus", ""),
+                                        "reason": t.get("stoppedReason", "") or "",
+                                        "exit_code": cs[0].get("exitCode"),
+                                        "stopped_at": float(t.get("stoppedAt", 0) or 0)}
+    return out, ""
+
+
+def logs_get(group, stream, lines):
+    """ストリームの最後の lines 行。(list, err)。グループやストリームがまだ無ければ空"""
+    r = json11_call("logs", "Logs_20140328.GetLogEvents",
+                    {"logGroupName": group, "logStreamName": stream, "limit": int(lines), "startFromHead": False})
     if not r.ok or r.status != 200:
         if r.ok and b"ResourceNotFoundException" in r.body:
             return [], ""
-        return [], json11_error("Logs", r)
-    try:
-        streams = json.loads(r.body).get("logStreams", [])
-    except Exception:
-        return [], "bad DescribeLogStreams response"
-    if not streams:
-        return [], ""
-    r = json11_call("logs", "Logs_20140328.GetLogEvents",
-                    {"logGroupName": group, "logStreamName": streams[0].get("logStreamName", ""),
-                     "limit": int(lines), "startFromHead": False})
-    if not r.ok or r.status != 200:
         return [], json11_error("Logs", r)
     try:
         return [str(e.get("message", "")).rstrip("\n") for e in json.loads(r.body).get("events", [])], ""

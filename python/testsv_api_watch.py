@@ -1,35 +1,50 @@
-"""常駐させるもの（ストリームの受信・解析など）の起動・停止。C++ 版は cpp/main/testsv_api_watch.h。
+"""常駐させるもの（ストリームの受信・解析など）を、プロジェクトごとに起動・停止する。C++ 版は cpp/main/testsv_api_watch.h。
 
 両方とも同じ API・同じ fail message・同じ DATA_ROOT の置き方。片方だけ直さないこと。
-何を常駐させるかは spec/watchers.json（WATCHERS_SPEC で場所を変えられる）。
+何を常駐させられるか（種類）は spec/watchers.json（WATCHERS_SPEC で場所を変えられる）。
+プロジェクトは会社ごと（lambda_batch_base のプロジェクトと同じ）。1 プロジェクト = 動かすもの 1 つ。
 
-POST /api/watch/v0/config {}              → {"user", "company": {"id", "name"} か null, "runner"}（会社に入っていなくても答える）
-POST /api/watch/v0/list   {}              → {"runner", "watchers": [状態, ...]}
-POST /api/watch/v0/start  {"name": 名前}  → {"watcher": 状態}
-POST /api/watch/v0/stop   {"name": 名前}  → {"watcher": 状態}
-POST /api/watch/v0/log    {"name": 名前, "lines": 1〜200（既定 30）} → {"lines": [...]}
+POST /api/watch/v0/config          {}                     → {"user", "company": {"id", "name"} か null, "runner",
+                                                              "types": [{"type", "title"}, ...]}（会社に入っていなくても答える）
+POST /api/watch/v0/project_create  {"name", "type"}       → {"project_id"}
+POST /api/watch/v0/project_list    {}                     → {"runner", "projects": [状態, ...]}（新しい順）
+POST /api/watch/v0/project_rename  {"project_id", "name"} → {}
+POST /api/watch/v0/project_delete  {"project_id"}         → {}（動いていれば止めてから消す）
+POST /api/watch/v0/start           {"project_id"}         → {"project": 状態}
+POST /api/watch/v0/stop            {"project_id"}         → {"project": 状態}
+POST /api/watch/v0/log             {"project_id", "lines": 1〜200（既定 30）} → {"lines": [...]}
 
-状態 = {"name", "title", "state": stopped | starting | running | stopping, "desired", "running", "event", "event_time"}
-ログインしていて、会社に入っている人が使える（いまは会社を問わず同じものを操作する）。
+状態 = {"project_id", "name", "type", "title", "user", "created_at",
+        "state": stopped | starting | running | stopping | crashed（動かしておくはずが止まっている）,
+        "desired": 0/1, "running": 0/1, "event", "event_time"}
+動かすものには環境変数 PROJECT_ID と PROJECT_NAME を渡す。
 
 runner（ECS_CLUSTER があれば ecs、無ければ local）:
-  ecs   ECS のサービス ECS_SERVICE_PREFIX + 名前 の desiredCount を 1 / 0 にする。ログは CloudWatch Logs の
-        LOG_GROUP_PREFIX + 名前 の最新のストリーム
-  local 子プロセスとして動かす。DATA_ROOT/watch/<名前>/ に pid（動いているプロセス）、state.json（最後の操作）、
-        log.txt（標準出力と標準エラー）。停止は POSIX では SIGTERM、Windows では TerminateProcess（強制終了）
+  ecs   Fargate のタスクをプロジェクトごとに 1 つ立てる（RunTask、startedBy = project_id）。タスク定義は
+        ECS_TASK_PREFIX + 種類、コンテナ名は種類、ネットワークは ECS_SUBNETS / ECS_SECURITY_GROUPS（カンマ区切り）、
+        ECS_PUBLIC_IP=1 なら公開 IP。ログは CloudWatch Logs の LOG_GROUP_PREFIX + 種類 の
+        「種類/種類/タスク ID」（タスク定義の awslogs-stream-prefix は種類にしておく）
+  local 子プロセスとして動かす。DATA_ROOT/watch/<project_id>/log.txt（標準出力と標準エラー）、pid は DB。
+        停止は POSIX では SIGTERM、Windows では TerminateProcess（強制終了）
 """
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import time
 
 import app_common as app
 import aws_client as awsc
+import model_watch
+from database import engine
 from testsv_api_common import data_root, fail, make, who
 from fastapi import APIRouter
 
 router = APIRouter()
+WP = model_watch.WatchProject
+model_watch.Base.metadata.create_all(bind=engine, tables=[WP.__table__])
 
 _SPEC = None
 LOCAL_START_WAIT = 2.0  # s。起動してすぐ落ちたら（コマンドが無いなど）分かるように少し待つ
@@ -57,24 +72,57 @@ def runner():
     return "ecs" if app.env("ECS_CLUSTER") else "local"
 
 
-def find_watcher(p):
-    name = p.get("name") if isinstance(p, dict) else None
-    if not isinstance(name, str) or name not in watchers_spec()["watchers"]:
-        return None, None
-    return name, watchers_spec()["watchers"][name]
+def runner():
+    return "ecs" if app.env("ECS_CLUSTER") else "local"
+
+
+def type_spec(t):
+    ws = watchers_spec()["watchers"]
+    return ws.get(t) if isinstance(t, str) and isinstance(ws.get(t), dict) else None
+
+
+_ID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def get_project_id(p):
+    v = p.get("project_id") if isinstance(p, dict) else None
+    return v if isinstance(v, str) and _ID_RE.match(v) else None
+
+
+def get_name(p):
+    """プロジェクト名: 前後の空白を除いて 1〜100 文字、改行などの制御文字なし"""
+    v = p.get("name") if isinstance(p, dict) else None
+    if not isinstance(v, str):
+        return None
+    v = v.strip(" \t\r\n\f\v")
+    if not 1 <= len(v) <= 100 or any(ord(c) < 32 or ord(c) == 127 for c in v):
+        return None
+    return v
+
+
+def find_project(db, co, project_id):
+    return db.query(WP).filter(WP.project_id == project_id, WP.company == co, WP.status == "active").first()
+
+
+def set_event(row, msg):
+    row.event, row.event_time = msg, app.now_str()
+    row.updated_at = row.event_time
+
+
+def project_env(row):
+    return {"PROJECT_ID": row.project_id, "PROJECT_NAME": row.name}
 
 
 # ---- local: 子プロセス ----
 
-def wdir(name):
-    return os.path.join(data_root(), "watch", name)
+def wdir(project_id):
+    return os.path.join(data_root(), "watch", project_id)
 
 
-def read_pid(name):
+def task_pid(row):
     try:
-        with open(os.path.join(wdir(name), "pid"), encoding="utf-8") as f:
-            return int(f.read().strip() or 0)
-    except (OSError, ValueError):
+        return int(row.task or 0)
+    except ValueError:
         return 0
 
 
@@ -105,63 +153,45 @@ def pid_alive(pid):
         return False
 
 
-def write_state(name, action, message):
-    app.write_file(os.path.join(wdir(name), "state.json"),
-                   json.dumps({"action": action, "message": message, "time": time.time()}).encode("utf-8"))
-
-
-def local_status(name, spec):
-    st = app.read_json_file(os.path.join(wdir(name), "state.json"))
-    st = st if isinstance(st, dict) else {}
-    alive = pid_alive(read_pid(name))
-    want = 1 if st.get("action") == "start" else 0
-    if alive:
-        state = "running" if want else "stopping"
-    else:
-        state = "stopped"
-    return {"name": name, "title": spec.get("title", name), "state": state, "desired": want,
-            "running": 1 if alive else 0, "event": st.get("message", ""), "event_time": float(st.get("time", 0) or 0)}
-
-
 def local_command(spec):
     py = app.env("PYTHON") or ("python" if os.name == "nt" else "python3")
     root = app.env("WATCH_ROOT") or "."
     return [str(a).replace("{python}", py).replace("{root}", root) for a in spec.get("local", [])]
 
 
-def local_start(name, spec):
-    if pid_alive(read_pid(name)):
+def local_start(row, spec):
+    """起動できなければ fail の message、できれば空文字"""
+    if pid_alive(task_pid(row)):
         return ""
     args = local_command(spec)
     if not args:
-        return "no local command for " + name
-    os.makedirs(wdir(name), exist_ok=True)
-    log = open(os.path.join(wdir(name), "log.txt"), "ab")
+        return "no local command for " + row.type
+    os.makedirs(wdir(row.project_id), exist_ok=True)
+    log = open(os.path.join(wdir(row.project_id), "log.txt"), "ab")
     kw = {}
     if os.name == "nt":
         kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000  # CREATE_NO_WINDOW
     else:
         kw["start_new_session"] = True
     try:
-        pr = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **kw)
+        pr = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                              env=dict(os.environ, **project_env(row)), **kw)
     except OSError:
         log.close()
         return "cannot start: " + args[0]
     log.close()
-    app.write_file(os.path.join(wdir(name), "pid"), str(pr.pid).encode("utf-8"))
-    write_state(name, "start", "started (pid %d)" % pr.pid)
+    row.task = str(pr.pid)
     t0 = time.time()
     while time.time() - t0 < LOCAL_START_WAIT:
         if pr.poll() is not None:
-            write_state(name, "stop", "exited right after start (code %s)" % pr.returncode)
             return "exited right after start (code %s)" % pr.returncode
         time.sleep(0.1)
+    set_event(row, "started (pid %d)" % pr.pid)
     return ""
 
 
-def local_stop(name):
-    pid = read_pid(name)
-    write_state(name, "stop", "stop requested")
+def local_stop(row):
+    pid = task_pid(row)
     if not pid_alive(pid):
         return ""
     try:
@@ -180,9 +210,9 @@ def local_stop(name):
     return ""
 
 
-def local_log(name, lines):
+def local_log(project_id, lines):
     try:
-        with open(os.path.join(wdir(name), "log.txt"), "rb") as f:
+        with open(os.path.join(wdir(project_id), "log.txt"), "rb") as f:
             f.seek(0, 2)
             size = f.tell()
             start = max(0, size - LOG_TAIL_BYTES)
@@ -198,77 +228,211 @@ def local_log(name, lines):
     return out[-lines:]
 
 
-# ---- ecs: ECS のサービス ----
+# ---- ecs: Fargate のタスク ----
 
-def ecs_names(name):
-    return app.env("ECS_CLUSTER"), app.env("ECS_SERVICE_PREFIX") + name, app.env("LOG_GROUP_PREFIX") + name
+def csv_env(name):
+    return [x.strip() for x in app.env(name).split(",") if x.strip()]
 
 
-def ecs_status(name, spec):
-    cluster, service, _ = ecs_names(name)
-    d, err = awsc.ecs_describe_service(cluster, service)
-    if d is None:
-        return None, err
-    desired, running, pending = d["desired"], d["running"], d["pending"]
-    if desired > 0:
-        state = "running" if running > 0 else "starting"
+def ecs_start(row):
+    arn, err = awsc.ecs_run_task(app.env("ECS_CLUSTER"), app.env("ECS_TASK_PREFIX") + row.type, row.type,
+                                 row.project_id, project_env(row), csv_env("ECS_SUBNETS"),
+                                 csv_env("ECS_SECURITY_GROUPS"), app.env("ECS_PUBLIC_IP") == "1")
+    if not arn:
+        return err
+    row.task = arn
+    set_event(row, "task started " + arn.rsplit("/", 1)[-1])
+    return ""
+
+
+def ecs_log_names(row):
+    task_id = (row.task or "").rsplit("/", 1)[-1]
+    return app.env("LOG_GROUP_PREFIX") + row.type, "%s/%s/%s" % (row.type, row.type, task_id)
+
+
+# ---- 状態 ----
+
+def project_json(row, info):
+    """info: ecs ならそのタスクの DescribeTasks の結果（無ければ None）。local では使わない"""
+    spec = type_spec(row.type) or {}
+    event, event_time = row.event or "", row.event_time or ""
+    if runner() == "ecs":
+        last = info["last"] if info else "STOPPED"
+        if last == "STOPPED":
+            alive, busy = False, False
+            if info:
+                event = info["reason"] + ("" if info["exit_code"] is None else " (exit %s)" % info["exit_code"])
+                event_time = app.utc_str(info["stopped_at"]) if info["stopped_at"] else event_time
+        else:
+            alive, busy = last == "RUNNING", last != "RUNNING"
     else:
-        state = "stopping" if running + pending > 0 else "stopped"
-    return {"name": name, "title": spec.get("title", name), "state": state, "desired": desired,
-            "running": running, "event": d["event"], "event_time": d["event_time"]}, ""
+        alive, busy = pid_alive(task_pid(row)), False
+    if row.desired:
+        state = "running" if alive else ("starting" if busy else ("crashed" if row.task else "stopped"))
+    else:
+        state = "stopping" if alive or busy else "stopped"
+    return {"project_id": row.project_id, "name": row.name, "type": row.type, "title": spec.get("title", row.type),
+            "user": row.user, "created_at": row.created_at, "state": state, "desired": int(row.desired),
+            "running": 1 if alive else 0, "event": event, "event_time": event_time}
+
+
+def ecs_infos(rows):
+    arns = [r.task for r in rows if r.task]
+    if runner() != "ecs" or not arns:
+        return {}, ""
+    return awsc.ecs_describe_tasks(app.env("ECS_CLUSTER"), arns)
+
+
+def is_alive(row):
+    """(動いているか, err)。ecs では止まりきっていないものも動いているとみなす"""
+    if runner() != "ecs":
+        return pid_alive(task_pid(row)), ""
+    if not row.task:
+        return False, ""
+    infos, err = ecs_infos([row])
+    if err:
+        return False, err
+    info = infos.get(row.task)
+    return bool(info) and info["last"] != "STOPPED", ""
 
 
 # ---- API ----
-
-def status_of(name, spec):
-    if runner() == "ecs":
-        return ecs_status(name, spec)
-    return local_status(name, spec), ""
-
 
 def api_config(db, p, auth, req):
     """画面がログインした人と会社を知るため。会社に入っていない人にも答える（画面が案内を出す）"""
     w = who(db, auth, False)
     if w.err:
         return fail(w.err)
-    return {"status": "success", "user": w.user, "runner": runner(),
+    types = [{"type": k, "title": v.get("title", k)} for k, v in sorted(watchers_spec()["watchers"].items())]
+    return {"status": "success", "user": w.user, "runner": runner(), "types": types,
             "company": {"id": w.company, "name": w.company_name} if w.company else None}
 
 
-def api_list(db, p, auth, req):
+def api_project_create(db, p, auth, req):
     w = who(db, auth)
     if w.err:
         return fail(w.err)
-    out = []
-    for name, spec in watchers_spec()["watchers"].items():
-        s, err = status_of(name, spec)
-        if s is None:
-            return fail(err)
-        out.append(s)
-    return {"status": "success", "runner": runner(), "watchers": out}
+    t = p.get("type")
+    if type_spec(t) is None:
+        return fail("bad type")
+    name = get_name(p)
+    if name is None:
+        return fail("bad name")
+    project_id = app.random_hex(16)
+    now = app.now_str()
+    db.add(WP(project_id=project_id, company=w.company, name=name, type=t, user=w.user, status="active",
+              desired=0, task="", event="", event_time="", created_at=now, updated_at=now))
+    db.commit()
+    return {"status": "success", "project_id": project_id}
+
+
+def api_project_list(db, p, auth, req):
+    w = who(db, auth)
+    if w.err:
+        return fail(w.err)
+    rows = db.query(WP).filter(WP.company == w.company, WP.status == "active").order_by(WP.id.desc()).all()
+    infos, err = ecs_infos(rows)
+    if err:
+        return fail(err)
+    return {"status": "success", "runner": runner(), "projects": [project_json(r, infos.get(r.task)) for r in rows]}
+
+
+def _get_row(db, p, auth):
+    """(w, row, fail)"""
+    w = who(db, auth)
+    if w.err:
+        return w, None, fail(w.err)
+    project_id = get_project_id(p)
+    if not project_id:
+        return w, None, fail("project_id is required")
+    row = find_project(db, w.company, project_id)
+    if row is None:
+        return w, None, fail("no such project")
+    return w, row, None
+
+
+def api_project_rename(db, p, auth, req):
+    w, row, f = _get_row(db, p, auth)
+    if f:
+        return f
+    name = get_name(p)
+    if name is None:
+        return fail("bad name")
+    row.name, row.updated_at = name, app.now_str()
+    db.commit()
+    return {"status": "success"}
+
+
+def stop_row(row):
+    row.desired = 0
+    if runner() == "ecs":
+        alive, err = is_alive(row)
+        if err:
+            return err
+        if alive:
+            ok, err = awsc.ecs_stop_task(app.env("ECS_CLUSTER"), row.task, "stopped from the watch page")
+            if not ok:
+                return err
+    else:
+        err = local_stop(row)
+        if err:
+            return err
+    set_event(row, "stop requested")
+    return ""
+
+
+def api_project_delete(db, p, auth, req):
+    w, row, f = _get_row(db, p, auth)
+    if f:
+        return f
+    err = stop_row(row)
+    if err:
+        db.rollback()
+        return fail(err)
+    row.status = "deleted"
+    db.commit()
+    if runner() != "ecs":
+        for _ in range(20):   # Windows: 止めたプロセスがログを閉じるまで少し待つ
+            shutil.rmtree(wdir(row.project_id), ignore_errors=True)
+            if not os.path.exists(wdir(row.project_id)):
+                break
+            time.sleep(0.1)
+    print("watch: delete %s by %s" % (row.project_id, w.user), file=sys.stderr)
+    return {"status": "success"}
 
 
 def _start_stop(db, p, auth, start):
-    w = who(db, auth)
-    if w.err:
-        return fail(w.err)
-    name, spec = find_watcher(p)
-    if name is None:
-        return fail("no such watcher")
-    if runner() == "ecs":
-        cluster, service, _ = ecs_names(name)
-        ok, err = awsc.ecs_set_desired(cluster, service, 1 if start else 0)
-        if not ok:
-            return fail(err)
-    else:
-        err = local_start(name, spec) if start else local_stop(name)
+    w, row, f = _get_row(db, p, auth)
+    if f:
+        return f
+    if start:
+        alive, err = is_alive(row)
         if err:
             return fail(err)
-    s, err = status_of(name, spec)
-    if s is None:
+        row.desired = 1
+        if not alive:
+            spec = type_spec(row.type)
+            if spec is None:
+                err = "no such type: " + row.type
+            else:
+                err = ecs_start(row) if runner() == "ecs" else local_start(row, spec)
+            if err:
+                row.desired = 0
+                set_event(row, err)
+                db.commit()
+                return fail(err)
+    else:
+        err = stop_row(row)
+        if err:
+            db.rollback()
+            return fail(err)
+    row.updated_at = app.now_str()
+    db.commit()
+    infos, err = ecs_infos([row])
+    if err:
         return fail(err)
-    print("watch: %s %s by %s" % ("start" if start else "stop", name, w.user), file=sys.stderr)
-    return {"status": "success", "watcher": s}
+    print("watch: %s %s by %s" % ("start" if start else "stop", row.project_id, w.user), file=sys.stderr)
+    return {"status": "success", "project": project_json(row, infos.get(row.task))}
 
 
 def api_start(db, p, auth, req):
@@ -280,25 +444,28 @@ def api_stop(db, p, auth, req):
 
 
 def api_log(db, p, auth, req):
-    w = who(db, auth)
-    if w.err:
-        return fail(w.err)
-    name, spec = find_watcher(p)
-    if name is None:
-        return fail("no such watcher")
+    w, row, f = _get_row(db, p, auth)
+    if f:
+        return f
     n = p.get("lines", 30)
     if not isinstance(n, int) or isinstance(n, bool) or n < 1 or n > 200:
         return fail("lines must be 1..200")
     if runner() == "ecs":
-        lines, err = awsc.logs_tail(ecs_names(name)[2], n)
+        if not row.task:
+            return {"status": "success", "lines": []}
+        group, stream = ecs_log_names(row)
+        lines, err = awsc.logs_get(group, stream, n)
         if err:
             return fail(err)
     else:
-        lines = local_log(name, n)
+        lines = local_log(row.project_id, n)
     return {"status": "success", "lines": lines}
 
 
-for _name, _fn in [("config", api_config), ("list", api_list), ("start", api_start), ("stop", api_stop), ("log", api_log)]:
+for _name, _fn in [("config", api_config), ("project_create", api_project_create),
+                   ("project_list", api_project_list), ("project_rename", api_project_rename),
+                   ("project_delete", api_project_delete), ("start", api_start), ("stop", api_stop),
+                   ("log", api_log)]:
     router.add_api_route("/watch/v0/" + _name, make(_fn), methods=["POST"])
 
 print("watch: runner=%s" % runner(), file=sys.stderr)

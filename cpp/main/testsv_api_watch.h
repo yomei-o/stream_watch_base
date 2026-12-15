@@ -1,25 +1,36 @@
-// 常駐させるもの（ストリームの受信・解析など）の起動・停止。Python 版は python/testsv_api_watch.py。
+// 常駐させるもの（ストリームの受信・解析など）を、プロジェクトごとに起動・停止する。Python 版は python/testsv_api_watch.py。
 //
 // 両方とも同じ API・同じ fail message・同じ DATA_ROOT の置き方。片方だけ直さないこと。
-// 何を常駐させるかは spec/watchers.json（WATCHERS_SPEC で場所を変えられる）。
+// 何を常駐させられるか（種類）は spec/watchers.json（WATCHERS_SPEC で場所を変えられる）。
+// プロジェクトは会社ごと（lambda_batch_base のプロジェクトと同じ）。1 プロジェクト = 動かすもの 1 つ。
 //
-// POST /api/watch/v0/list   {}              → {"runner", "watchers": [状態, ...]}
-// POST /api/watch/v0/start  {"name": 名前}  → {"watcher": 状態}
-// POST /api/watch/v0/stop   {"name": 名前}  → {"watcher": 状態}
-// POST /api/watch/v0/log    {"name": 名前, "lines": 1〜200（既定 30）} → {"lines": [...]}
+// POST /api/watch/v0/config          {}                     → {"user", "company": {"id", "name"} か null, "runner",
+//                                                               "types": [{"type", "title"}, ...]}（会社に入っていなくても答える）
+// POST /api/watch/v0/project_create  {"name", "type"}       → {"project_id"}
+// POST /api/watch/v0/project_list    {}                     → {"runner", "projects": [状態, ...]}（新しい順）
+// POST /api/watch/v0/project_rename  {"project_id", "name"} → {}
+// POST /api/watch/v0/project_delete  {"project_id"}         → {}（動いていれば止めてから消す）
+// POST /api/watch/v0/start           {"project_id"}         → {"project": 状態}
+// POST /api/watch/v0/stop            {"project_id"}         → {"project": 状態}
+// POST /api/watch/v0/log             {"project_id", "lines": 1〜200（既定 30）} → {"lines": [...]}
 //
-// 状態 = {"name", "title", "state": stopped | starting | running | stopping, "desired", "running", "event", "event_time"}
-// ログインしていて、会社に入っている人が使える（いまは会社を問わず同じものを操作する）。
+// 状態 = {"project_id", "name", "type", "title", "user", "created_at",
+//         "state": stopped | starting | running | stopping | crashed（動かしておくはずが止まっている）,
+//         "desired": 0/1, "running": 0/1, "event", "event_time"}
+// 動かすものには環境変数 PROJECT_ID と PROJECT_NAME を渡す。
 //
 // runner（ECS_CLUSTER があれば ecs、無ければ local）:
-//   ecs   ECS のサービス ECS_SERVICE_PREFIX + 名前 の desiredCount を 1 / 0 にする。ログは CloudWatch Logs の
-//         LOG_GROUP_PREFIX + 名前 の最新のストリーム
-//   local 子プロセスとして動かす。DATA_ROOT/watch/<名前>/ に pid（動いているプロセス）、state.json（最後の操作）、
-//         log.txt（標準出力と標準エラー）。停止は POSIX では SIGTERM、Windows では TerminateProcess（強制終了）
+//   ecs   Fargate のタスクをプロジェクトごとに 1 つ立てる（RunTask、startedBy = project_id）。タスク定義は
+//         ECS_TASK_PREFIX + 種類、コンテナ名は種類、ネットワークは ECS_SUBNETS / ECS_SECURITY_GROUPS（カンマ区切り）、
+//         ECS_PUBLIC_IP=1 なら公開 IP。ログは CloudWatch Logs の LOG_GROUP_PREFIX + 種類 の
+//         「種類/種類/タスク ID」（タスク定義の awslogs-stream-prefix は種類にしておく）
+//   local 子プロセスとして動かす。DATA_ROOT/watch/<project_id>/log.txt（標準出力と標準エラー）、pid は DB。
+//         停止は POSIX では SIGTERM、Windows では TerminateProcess（強制終了）
 #ifndef API_WATCH_H_
 #define API_WATCH_H_
 
 #include <chrono>
+#include <map>
 #include <thread>
 
 #ifdef _WIN32
@@ -38,6 +49,7 @@
 #include "aws_client.h"
 #include "database.h"
 #include "lambda_server.h"
+#include "model_watch.h"
 #include "testsv_api_common.h"
 
 namespace watch {
@@ -70,35 +82,9 @@ inline const json& watchers_spec()
 
 inline std::string runner() { return app::env("ECS_CLUSTER").empty() ? "local" : "ecs"; }
 
-// 名前が spec にあれば true
-inline bool find_watcher(const json& p, std::string& name, json& spec)
-{
-    if (!p.is_object() || !p.contains("name") || !p["name"].is_string()) return false;
-    name = p["name"].get<std::string>();
-    const json& ws = watchers_spec()["watchers"];
-    if (!ws.contains(name)) return false;
-    spec = ws[name];
-    return true;
-}
-
 inline double now_sec()
 {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-}
-
-// ---- local: 子プロセス ----
-
-inline fs::path wdir(const std::string& name) { return common::data_root() / "watch" / name; }
-
-inline long read_pid(const std::string& name)
-{
-    std::string s;
-    if (!app::read_file(wdir(name) / "pid", s)) return 0;
-    try {
-        return std::stol(s);
-    } catch (...) {
-        return 0;
-    }
 }
 
 inline bool pid_alive(long pid)
@@ -116,24 +102,6 @@ inline bool pid_alive(long pid)
     if (waitpid((pid_t)pid, &st, WNOHANG) == (pid_t)pid) return false;  // 自分の子で、もう終わっていた
     return kill((pid_t)pid, 0) == 0;
 #endif
-}
-
-inline void write_state(const std::string& name, const std::string& action, const std::string& message)
-{
-    app::write_file(wdir(name) / "state.json",
-                    json{{"action", action}, {"message", message}, {"time", now_sec()}}.dump());
-}
-
-inline json local_status(const std::string& name, const json& spec)
-{
-    json st = app::read_json_file(wdir(name) / "state.json");
-    if (!st.is_object()) st = json::object();
-    bool alive = pid_alive(read_pid(name));
-    int want = st.value("action", "") == "start" ? 1 : 0;
-    std::string state = alive ? (want ? "running" : "stopping") : "stopped";
-    double t = st.contains("time") && st["time"].is_number() ? st["time"].get<double>() : 0.0;
-    return {{"name", name}, {"title", spec.value("title", name)}, {"state", state}, {"desired", want},
-            {"running", alive ? 1 : 0}, {"event", st.value("message", "")}, {"event_time", t}};
 }
 
 inline std::vector<std::string> local_command(const json& spec)
@@ -176,43 +144,197 @@ inline std::string win_quote(const std::string& a)
 }
 #endif
 
-// 起動して pid を返す。exited は「すぐ落ちた」ときの終了コード（落ちていなければ -1000）
-inline std::string local_start(const std::string& name, const json& spec)
+// ---- プロジェクト（DB の 1 行）----
+
+struct Row {
+    std::string project_id, company, name, type, user, task, event, event_time, created_at, updated_at;
+    int desired = 0;
+};
+
+inline void create_tables(sql::connection& db)
 {
-    if (pid_alive(read_pid(name))) return "";
+#ifdef USE_MYSQL
+    const char* id = "id int PRIMARY KEY AUTO_INCREMENT";
+#else
+    const char* id = "id INTEGER PRIMARY KEY AUTOINCREMENT";
+#endif
+    db.execute(std::string("CREATE TABLE IF NOT EXISTS watch_project (") + id +
+               ", project_id TEXT NOT NULL, company TEXT NOT NULL, name TEXT NOT NULL, type TEXT NOT NULL,"
+               " user TEXT NOT NULL, status TEXT NOT NULL, desired INTEGER NOT NULL, task TEXT, event TEXT,"
+               " event_time TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)");
+}
+
+template <typename R>
+inline Row to_row(const R& r)
+{
+    auto str = [](const auto& f) { return f.is_null() ? std::string() : std::string(f); };
+    Row o;
+    o.project_id = str(r.projectId);
+    o.company = str(r.company);
+    o.name = str(r.name);
+    o.type = str(r.type);
+    o.user = str(r.user);
+    o.task = str(r.task);
+    o.event = str(r.event);
+    o.event_time = str(r.eventTime);
+    o.created_at = str(r.createdAt);
+    o.updated_at = str(r.updatedAt);
+    o.desired = r.desired.is_null() ? 0 : (int)(int64_t)r.desired;
+    return o;
+}
+
+inline bool find_project(sql::connection& db, const std::string& co, const std::string& project_id, Row& out)
+{
+    const auto tab = test::watch::WatchProject{};
+    for (const auto& r : db(select(all_of(tab)).from(tab).where(tab.projectId == project_id and tab.company == co and
+                                                                tab.status == "active"))) {
+        out = to_row(r);
+        return true;
+    }
+    return false;
+}
+
+inline void save_row(sql::connection& db, const Row& r)
+{
+    const auto tab = test::watch::WatchProject{};
+    db(update(tab)
+           .set(tab.name = r.name, tab.desired = r.desired, tab.task = r.task, tab.event = r.event,
+                tab.eventTime = r.event_time, tab.updatedAt = r.updated_at)
+           .where(tab.projectId == r.project_id and tab.company == r.company));
+}
+
+inline void set_event(Row& r, const std::string& msg)
+{
+    r.event = msg;
+    r.event_time = app::now_str();
+    r.updated_at = r.event_time;
+}
+
+inline std::map<std::string, std::string> project_env(const Row& r)
+{
+    return {{"PROJECT_ID", r.project_id}, {"PROJECT_NAME", r.name}};
+}
+
+inline const json* type_spec(const std::string& t)
+{
+    const json& ws = watchers_spec()["watchers"];
+    if (t.empty() || !ws.contains(t) || !ws[t].is_object()) return nullptr;
+    return &ws[t];
+}
+
+inline bool get_project_id(const json& p, std::string& out)
+{
+    if (!p.is_object() || !p.contains("project_id") || !p["project_id"].is_string()) return false;
+    out = p["project_id"].get<std::string>();
+    if (out.size() != 32) return false;
+    for (char c : out)
+        if (!isxdigit((unsigned char)c)) return false;
+    return true;
+}
+
+// プロジェクト名: 前後の空白を除いて 1〜100 文字、改行などの制御文字なし
+inline bool get_name(const json& p, std::string& out)
+{
+    if (!p.is_object() || !p.contains("name") || !p["name"].is_string()) return false;
+    std::string v = p["name"];
+    const char* ws = " \t\r\n\f\v";
+    size_t b = v.find_first_not_of(ws), e = v.find_last_not_of(ws);
+    if (b == std::string::npos) return false;
+    v = v.substr(b, e - b + 1);
+    size_t n = 0;
+    for (unsigned char c : v) {
+        if (c < 32 || c == 127) return false;
+        if ((c & 0xC0) != 0x80) n++;
+    }
+    if (n < 1 || n > 100) return false;
+    out = v;
+    return true;
+}
+
+// ---- local: 子プロセス ----
+
+inline fs::path wdir(const std::string& project_id) { return common::data_root() / "watch" / project_id; }
+
+inline long task_pid(const Row& r)
+{
+    try {
+        return r.task.empty() ? 0 : std::stol(r.task);
+    } catch (...) {
+        return 0;
+    }
+}
+
+#ifdef _WIN32
+inline std::wstring widen(const std::string& s)
+{
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+// 今の環境変数に extra を足した（同じ名前は置き換えた）Unicode の環境ブロック
+inline std::wstring env_block(const std::map<std::string, std::string>& extra)
+{
+    std::wstring out;
+    wchar_t* base = GetEnvironmentStringsW();
+    for (wchar_t* p = base; p && *p; p += wcslen(p) + 1) {
+        std::wstring kv(p);
+        bool replaced = false;
+        for (auto& [k, v] : extra) {
+            std::wstring wk = widen(k) + L"=";
+            if (kv.size() >= wk.size() && _wcsnicmp(kv.c_str(), wk.c_str(), wk.size()) == 0) replaced = true;
+        }
+        if (!replaced) out += kv + L'\0';
+    }
+    if (base) FreeEnvironmentStringsW(base);
+    for (auto& [k, v] : extra) out += widen(k) + L"=" + widen(v) + L'\0';
+    out += L'\0';
+    return out;
+}
+#endif
+
+// 起動できなければ fail の message、できれば空。r.task に pid を入れる
+inline std::string local_start(Row& r, const json& spec)
+{
+    if (pid_alive(task_pid(r))) return "";
     auto args = local_command(spec);
-    if (args.empty()) return "no local command for " + name;
+    if (args.empty()) return "no local command for " + r.type;
     std::error_code ec;
-    fs::create_directories(wdir(name), ec);
-    fs::path logp = wdir(name) / "log.txt";
+    fs::create_directories(wdir(r.project_id), ec);
+    fs::path logp = wdir(r.project_id) / "log.txt";
     long pid = 0;
-    int exit_code = -1000;
+    int exit_code = -1000;  // すぐ落ちたときの終了コード（落ちていなければ -1000）
+    auto envs = project_env(r);
 #ifdef _WIN32
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE log = CreateFileW(logp.wstring().c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                             OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE log = CreateFileW(logp.wstring().c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             &sa, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (log == INVALID_HANDLE_VALUE) return "cannot start: " + args[0];
     HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     std::string cmd;
     for (auto& a : args) cmd += (cmd.empty() ? "" : " ") + win_quote(a);
-    STARTUPINFOA si{};
+    STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdInput = nul;
     si.hStdOutput = log;
     si.hStdError = log;
     PROCESS_INFORMATION pi{};
-    std::vector<char> buf(cmd.begin(), cmd.end());
-    buf.push_back('\0');
-    BOOL ok = CreateProcessA(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
-                             nullptr, nullptr, &si, &pi);
+    std::wstring wcmd = widen(cmd);
+    std::vector<wchar_t> buf(wcmd.begin(), wcmd.end());
+    buf.push_back(L'\0');
+    std::wstring eb = env_block(envs);
+    BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE,
+                             CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, (LPVOID)eb.data(),
+                             nullptr, &si, &pi);
     CloseHandle(log);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!ok) return "cannot start: " + args[0];
     pid = (long)pi.dwProcessId;
     CloseHandle(pi.hThread);
-    app::write_file(wdir(name) / "pid", std::to_string(pid));
-    write_state(name, "start", "started (pid " + std::to_string(pid) + ")");
+    r.task = std::to_string(pid);
     double t0 = now_sec();
     while (now_sec() - t0 < LOCAL_START_WAIT) {
         if (WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0) {
@@ -246,6 +368,7 @@ inline std::string local_start(const std::string& name, const json& spec)
         if (nul >= 0) dup2(nul, 0);
         dup2(fd, 1);
         dup2(fd, 2);
+        for (auto& [k, v] : envs) setenv(k.c_str(), v.c_str(), 1);
         std::vector<char*> argv;
         for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
         argv.push_back(nullptr);
@@ -264,8 +387,7 @@ inline std::string local_start(const std::string& name, const json& spec)
         return "cannot start: " + args[0];
     }
     pid = (long)p;
-    app::write_file(wdir(name) / "pid", std::to_string(pid));
-    write_state(name, "start", "started (pid " + std::to_string(pid) + ")");
+    r.task = std::to_string(pid);
     double t0 = now_sec();
     while (now_sec() - t0 < LOCAL_START_WAIT) {
         int st = 0;
@@ -276,18 +398,14 @@ inline std::string local_start(const std::string& name, const json& spec)
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 #endif
-    if (exit_code != -1000) {
-        std::string m = "exited right after start (code " + std::to_string(exit_code) + ")";
-        write_state(name, "stop", m);
-        return m;
-    }
+    if (exit_code != -1000) return "exited right after start (code " + std::to_string(exit_code) + ")";
+    set_event(r, "started (pid " + std::to_string(pid) + ")");
     return "";
 }
 
-inline std::string local_stop(const std::string& name)
+inline std::string local_stop(const Row& r)
 {
-    long pid = read_pid(name);
-    write_state(name, "stop", "stop requested");
+    long pid = task_pid(r);
     if (!pid_alive(pid)) return "";
 #ifdef _WIN32
     HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
@@ -301,10 +419,10 @@ inline std::string local_stop(const std::string& name)
     return "";
 }
 
-inline std::vector<std::string> local_log(const std::string& name, int lines)
+inline std::vector<std::string> local_log(const std::string& project_id, int lines)
 {
     std::vector<std::string> out;
-    fs::path p = wdir(name) / "log.txt";
+    fs::path p = wdir(project_id) / "log.txt";
     std::error_code ec;
     auto size = fs::file_size(p, ec);
     if (ec) return out;
@@ -328,34 +446,118 @@ inline std::vector<std::string> local_log(const std::string& name, int lines)
     return out;
 }
 
-// ---- ecs: ECS のサービス ----
+// ---- ecs: Fargate のタスク ----
 
-struct EcsNames {
-    std::string cluster, service, log_group;
-};
-inline EcsNames ecs_names(const std::string& name)
+inline std::vector<std::string> csv_env(const char* name)
 {
-    return {app::env("ECS_CLUSTER"), app::env("ECS_SERVICE_PREFIX") + name, app::env("LOG_GROUP_PREFIX") + name};
+    std::vector<std::string> out;
+    std::string s = app::env(name), cur;
+    s += ",";
+    for (char c : s) {
+        if (c == ',') {
+            size_t b = cur.find_first_not_of(" \t"), e = cur.find_last_not_of(" \t");
+            if (b != std::string::npos) out.push_back(cur.substr(b, e - b + 1));
+            cur.clear();
+        } else {
+            cur += c;
+        }
+    }
+    return out;
 }
 
-inline json ecs_status(const std::string& name, const json& spec, std::string& err)
+inline std::string task_id_of(const std::string& arn)
 {
-    auto n = ecs_names(name);
-    auto d = awsc::ecs_describe_service(n.cluster, n.service, err);
-    if (!d.found) return nullptr;
-    std::string state = d.desired > 0 ? (d.running > 0 ? "running" : "starting")
-                                      : (d.running + d.pending > 0 ? "stopping" : "stopped");
-    return {{"name", name}, {"title", spec.value("title", name)}, {"state", state}, {"desired", d.desired},
-            {"running", d.running}, {"event", d.event}, {"event_time", d.event_time}};
+    size_t i = arn.rfind('/');
+    return i == std::string::npos ? arn : arn.substr(i + 1);
+}
+
+inline std::string ecs_start(Row& r)
+{
+    std::string err;
+    std::string arn = awsc::ecs_run_task(app::env("ECS_CLUSTER"), app::env("ECS_TASK_PREFIX") + r.type, r.type,
+                                         r.project_id, project_env(r), csv_env("ECS_SUBNETS"),
+                                         csv_env("ECS_SECURITY_GROUPS"), app::env("ECS_PUBLIC_IP") == "1", err);
+    if (arn.empty()) return err;
+    r.task = arn;
+    set_event(r, "task started " + task_id_of(arn));
+    return "";
+}
+
+// ---- 状態 ----
+
+// info: ecs ならそのタスクの DescribeTasks の結果（無ければ nullptr）。local では使わない
+inline json project_json(const Row& r, const awsc::EcsTask* info)
+{
+    const json* spec = type_spec(r.type);
+    std::string event = r.event, event_time = r.event_time;
+    bool alive = false, busy = false;
+    if (runner() == "ecs") {
+        std::string last = info ? info->last : "STOPPED";
+        if (last == "STOPPED") {
+            if (info) {
+                event = info->reason + (info->has_exit ? " (exit " + std::to_string(info->exit_code) + ")" : "");
+                if (info->stopped_at > 0) event_time = app::utc_str((time_t)info->stopped_at);
+            }
+        } else {
+            alive = last == "RUNNING";
+            busy = !alive;
+        }
+    } else {
+        alive = pid_alive(task_pid(r));
+    }
+    std::string state;
+    if (r.desired) state = alive ? "running" : (busy ? "starting" : (!r.task.empty() ? "crashed" : "stopped"));
+    else state = alive || busy ? "stopping" : "stopped";
+    return {{"project_id", r.project_id}, {"name", r.name}, {"type", r.type},
+            {"title", spec ? spec->value("title", r.type) : r.type}, {"user", r.user}, {"created_at", r.created_at},
+            {"state", state}, {"desired", r.desired}, {"running", alive ? 1 : 0}, {"event", event},
+            {"event_time", event_time}};
+}
+
+inline bool ecs_infos(const std::vector<Row>& rows, std::map<std::string, awsc::EcsTask>& out, std::string& err)
+{
+    std::vector<std::string> arns;
+    for (auto& r : rows)
+        if (!r.task.empty()) arns.push_back(r.task);
+    if (runner() != "ecs" || arns.empty()) return true;
+    return awsc::ecs_describe_tasks(app::env("ECS_CLUSTER"), arns, out, err);
+}
+
+inline const awsc::EcsTask* info_of(const std::map<std::string, awsc::EcsTask>& m, const Row& r)
+{
+    auto it = m.find(r.task);
+    return it == m.end() ? nullptr : &it->second;
+}
+
+// 動いているか。ecs では止まりきっていないものも動いているとみなす
+inline bool is_alive(const Row& r, std::string& err)
+{
+    if (runner() != "ecs") return pid_alive(task_pid(r));
+    if (r.task.empty()) return false;
+    std::map<std::string, awsc::EcsTask> m;
+    if (!ecs_infos({r}, m, err)) return false;
+    auto* i = info_of(m, r);
+    return i && i->last != "STOPPED";
+}
+
+inline std::string stop_row(Row& r)
+{
+    r.desired = 0;
+    std::string err;
+    if (runner() == "ecs") {
+        bool alive = is_alive(r, err);
+        if (!err.empty()) return err;
+        if (alive && !awsc::ecs_stop_task(app::env("ECS_CLUSTER"), r.task, "stopped from the watch page", err))
+            return err;
+    } else {
+        err = local_stop(r);
+        if (!err.empty()) return err;
+    }
+    set_event(r, "stop requested");
+    return "";
 }
 
 // ---- API ----
-
-inline json status_of(const std::string& name, const json& spec, std::string& err)
-{
-    if (runner() == "ecs") return ecs_status(name, spec, err);
-    return local_status(name, spec);
-}
 
 // 画面がログインした人と会社を知るため。会社に入っていない人にも答える（画面が案内を出す）
 inline json api_config(json& p, std::string auth)
@@ -365,44 +567,130 @@ inline json api_config(json& p, std::string auth)
     if (!w.err.empty()) return common::fail(w.err);
     json company = nullptr;
     if (!w.company.empty()) company = {{"id", w.company}, {"name", w.company_name}};
-    return {{"status", "success"}, {"user", w.user}, {"runner", runner()}, {"company", company}};
+    json types = json::array();
+    for (auto& [k, v] : watchers_spec()["watchers"].items()) types.push_back({{"type", k}, {"title", v.value("title", k)}});
+    return {{"status", "success"}, {"user", w.user}, {"runner", runner()}, {"types", types}, {"company", company}};
 }
 
-inline json api_list(json& p, std::string auth)
+inline json api_project_create(json& p, std::string auth)
 {
     sql::connection& db = get_sql_connection();
     common::Who w = common::who(db, auth);
     if (!w.err.empty()) return common::fail(w.err);
+    std::string t = p.is_object() && p.contains("type") && p["type"].is_string() ? p["type"].get<std::string>() : "";
+    if (!type_spec(t)) return common::fail("bad type");
+    std::string name;
+    if (!get_name(p, name)) return common::fail("bad name");
+    std::string project_id = app::random_hex(16), now = app::now_str();
+    const auto tab = test::watch::WatchProject{};
+    db(insert_into(tab).set(tab.projectId = project_id, tab.company = w.company, tab.name = name, tab.type = t,
+                            tab.user = w.user, tab.status = "active", tab.desired = 0, tab.task = "", tab.event = "",
+                            tab.eventTime = "", tab.createdAt = now, tab.updatedAt = now));
+    return {{"status", "success"}, {"project_id", project_id}};
+}
+
+inline json api_project_list(json& p, std::string auth)
+{
+    sql::connection& db = get_sql_connection();
+    common::Who w = common::who(db, auth);
+    if (!w.err.empty()) return common::fail(w.err);
+    const auto tab = test::watch::WatchProject{};
+    std::vector<Row> rows;
+    for (const auto& r : db(select(all_of(tab)).from(tab).where(tab.company == w.company and tab.status == "active")
+                                .order_by(tab.id.desc())))
+        rows.push_back(to_row(r));
+    std::map<std::string, awsc::EcsTask> infos;
+    std::string err;
+    if (!ecs_infos(rows, infos, err)) return common::fail(err);
     json out = json::array();
-    for (auto& [name, spec] : watchers_spec()["watchers"].items()) {
-        std::string err;
-        json s = status_of(name, spec, err);
-        if (s.is_null()) return common::fail(err);
-        out.push_back(s);
+    for (auto& r : rows) out.push_back(project_json(r, info_of(infos, r)));
+    return {{"status", "success"}, {"runner", runner()}, {"projects", out}};
+}
+
+// 失敗なら fail を返す（null でなければそれを返す）
+inline json get_row(sql::connection& db, const json& p, const std::string& auth, common::Who& w, Row& r)
+{
+    w = common::who(db, auth);
+    if (!w.err.empty()) return common::fail(w.err);
+    std::string project_id;
+    if (!get_project_id(p, project_id)) return common::fail("project_id is required");
+    if (!find_project(db, w.company, project_id, r)) return common::fail("no such project");
+    return nullptr;
+}
+
+inline json api_project_rename(json& p, std::string auth)
+{
+    sql::connection& db = get_sql_connection();
+    common::Who w;
+    Row r;
+    json f = get_row(db, p, auth, w, r);
+    if (!f.is_null()) return f;
+    std::string name;
+    if (!get_name(p, name)) return common::fail("bad name");
+    r.name = name;
+    r.updated_at = app::now_str();
+    save_row(db, r);
+    return {{"status", "success"}};
+}
+
+inline json api_project_delete(json& p, std::string auth)
+{
+    sql::connection& db = get_sql_connection();
+    common::Who w;
+    Row r;
+    json f = get_row(db, p, auth, w, r);
+    if (!f.is_null()) return f;
+    std::string err = stop_row(r);
+    if (!err.empty()) return common::fail(err);
+    save_row(db, r);
+    const auto tab = test::watch::WatchProject{};
+    db(update(tab).set(tab.status = "deleted").where(tab.projectId == r.project_id and tab.company == r.company));
+    if (runner() != "ecs") {
+        std::error_code ec;
+        fs::remove_all(wdir(r.project_id), ec);
+        for (int i = 0; ec && i < 20; i++) {  // Windows: 止めたプロセスがログを閉じるまで少し待つ
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            ec.clear();
+            fs::remove_all(wdir(r.project_id), ec);
+        }
     }
-    return {{"status", "success"}, {"runner", runner()}, {"watchers", out}};
+    fprintf(stderr, "watch: delete %s by %s\n", r.project_id.c_str(), w.user.c_str());
+    return {{"status", "success"}};
 }
 
 inline json start_stop(json& p, const std::string& auth, bool start)
 {
     sql::connection& db = get_sql_connection();
-    common::Who w = common::who(db, auth);
-    if (!w.err.empty()) return common::fail(w.err);
-    std::string name;
-    json spec;
-    if (!find_watcher(p, name, spec)) return common::fail("no such watcher");
+    common::Who w;
+    Row r;
+    json f = get_row(db, p, auth, w, r);
+    if (!f.is_null()) return f;
     std::string err;
-    if (runner() == "ecs") {
-        auto n = ecs_names(name);
-        if (!awsc::ecs_set_desired(n.cluster, n.service, start ? 1 : 0, err)) return common::fail(err);
+    if (start) {
+        bool alive = is_alive(r, err);
+        if (!err.empty()) return common::fail(err);
+        r.desired = 1;
+        if (!alive) {
+            const json* spec = type_spec(r.type);
+            if (!spec) err = "no such type: " + r.type;
+            else err = runner() == "ecs" ? ecs_start(r) : local_start(r, *spec);
+            if (!err.empty()) {
+                r.desired = 0;
+                set_event(r, err);
+                save_row(db, r);
+                return common::fail(err);
+            }
+        }
     } else {
-        err = start ? local_start(name, spec) : local_stop(name);
+        err = stop_row(r);
         if (!err.empty()) return common::fail(err);
     }
-    json s = status_of(name, spec, err);
-    if (s.is_null()) return common::fail(err);
-    fprintf(stderr, "watch: %s %s by %s\n", start ? "start" : "stop", name.c_str(), w.user.c_str());
-    return {{"status", "success"}, {"watcher", s}};
+    r.updated_at = app::now_str();
+    save_row(db, r);
+    std::map<std::string, awsc::EcsTask> infos;
+    if (!ecs_infos({r}, infos, err)) return common::fail(err);
+    fprintf(stderr, "watch: %s %s by %s\n", start ? "start" : "stop", r.project_id.c_str(), w.user.c_str());
+    return {{"status", "success"}, {"project", project_json(r, info_of(infos, r))}};
 }
 
 inline json api_start(json& p, std::string auth) { return start_stop(p, auth, true); }
@@ -411,25 +699,25 @@ inline json api_stop(json& p, std::string auth) { return start_stop(p, auth, fal
 inline json api_log(json& p, std::string auth)
 {
     sql::connection& db = get_sql_connection();
-    common::Who w = common::who(db, auth);
-    if (!w.err.empty()) return common::fail(w.err);
-    std::string name;
-    json spec;
-    if (!find_watcher(p, name, spec)) return common::fail("no such watcher");
+    common::Who w;
+    Row r;
+    json f = get_row(db, p, auth, w, r);
+    if (!f.is_null()) return f;
     int n = 30;
-    if (p.contains("lines")) {
-        const json& v = p["lines"];
-        if (!v.is_number_integer() || v.get<long long>() < 1 || v.get<long long>() > 200)
+    if (p.is_object() && p.contains("lines")) {
+        if (!p["lines"].is_number_integer() || p["lines"].get<long long>() < 1 || p["lines"].get<long long>() > 200)
             return common::fail("lines must be 1..200");
-        n = (int)v.get<long long>();
+        n = (int)p["lines"].get<long long>();
     }
     std::vector<std::string> lines;
     if (runner() == "ecs") {
+        if (r.task.empty()) return {{"status", "success"}, {"lines", json::array()}};
         std::string err;
-        lines = awsc::logs_tail(ecs_names(name).log_group, n, err);
+        lines = awsc::logs_get(app::env("LOG_GROUP_PREFIX") + r.type, r.type + "/" + r.type + "/" + task_id_of(r.task), n,
+                               err);
         if (!err.empty()) return common::fail(err);
     } else {
-        lines = local_log(name, n);
+        lines = local_log(r.project_id, n);
     }
     return {{"status", "success"}, {"lines", lines}};
 }
@@ -442,10 +730,17 @@ inline json api_empty(json& req, std::string auth = "") { return json::object();
 
 inline void init_api_watch(Server& svr)
 {
+    {
+        db_lock_t lk;
+        create_tables(get_sql_connection());
+    }
     fprintf(stderr, "watch: runner=%s\n", runner().c_str());
     watchers_spec();
     WATCH_ROUTE("config", api_config);
-    WATCH_ROUTE("list", api_list);
+    WATCH_ROUTE("project_create", api_project_create);
+    WATCH_ROUTE("project_list", api_project_list);
+    WATCH_ROUTE("project_rename", api_project_rename);
+    WATCH_ROUTE("project_delete", api_project_delete);
     WATCH_ROUTE("start", api_start);
     WATCH_ROUTE("stop", api_stop);
     WATCH_ROUTE("log", api_log);

@@ -7,15 +7,19 @@
 <link rel="stylesheet" href="../app/app.css">
 <style>
   :root { --accent: #6d28d9; }
-  .wrow { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .wrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .wrow h2 { margin: 0; font-size: 17px; }
+  .kind { font-size: 13px; color: #555; }
   .state { font-weight: 700; padding: 2px 10px; border-radius: 10px; font-size: 13px; }
   .s-running { background: #dcfce7; color: #166534; }
   .s-starting, .s-stopping { background: #fef3c7; color: #92400e; }
   .s-stopped { background: #e5e7eb; color: #374151; }
+  .s-crashed { background: #fee2e2; color: #991b1b; }
+  .grow { flex: 1; }
   pre.log { background: #111; color: #ddd; padding: 10px; border-radius: 6px; white-space: pre-wrap; font-size: 12px;
             min-height: 4em; max-height: 360px; overflow: auto; margin: 10px 0 0; }
-  .ev { font-size: 12px; }
+  .ev { font-size: 12px; margin: 6px 0 0; }
+  #newBox input { min-width: 16em; }
 </style>
 </head>
 <body>
@@ -28,6 +32,14 @@
   <p id="noCompany" class="card err" hidden>会社に登録されていません。会社の管理者に、このアカウントを会社のメンバーに追加してもらってください。</p>
   <div id="work" hidden>
     <p class="muted" id="runnerNote"></p>
+    <div class="card" id="newBox">
+      <div class="wrow"><b>新しいプロジェクト</b>
+        <input id="newName" placeholder="名前（例: 竹橋の渋滞）" maxlength="100">
+        <select id="newType"></select>
+        <button class="primary" id="btnCreate">作る</button></div>
+      <p class="muted ev">プロジェクトごとに 1 つずつ動かせます。プロジェクトは会社のメンバー全員で共有されます。</p>
+    </div>
+    <p class="muted" id="empty" hidden>プロジェクトはまだありません。上で作ってください。</p>
     <div id="list"></div>
   </div>
 </main>
@@ -35,61 +47,111 @@
 <script>
 const {$, esc} = LBB;
 const watch = (name, body) => LBB.api("/api/watch/v0/" + name, body);
-const STATE = {running: "動いています", starting: "起動中", stopping: "停止中", stopped: "止まっています"};
-const fmtTime = (t) => t ? new Date(t * 1000).toLocaleString("ja-JP") : "";
-const busy = new Set();
+const STATE = {running: "動いています", starting: "起動中", stopping: "停止中", stopped: "止まっています",
+               crashed: "落ちました"};
+// サーバの日時は UTC の "YYYY-MM-DD HH:MM:SS"
+const fmtTime = (t) => t ? new Date(t.replace(" ", "T") + "Z").toLocaleString("ja-JP") : "";
+const busy = new Set();      // 操作中のプロジェクト
+const openLog = new Set();   // ログを開いているプロジェクト
 
-function render(ws) {
-  const box = $("list");
-  for (const w of ws) {
-    let card = document.getElementById("w-" + w.name);
-    if (!card) {
-      card = document.createElement("div");
-      card.className = "card";
-      card.id = "w-" + w.name;
-      card.innerHTML = `<div class="wrow"><h2>${esc(w.title)}</h2><span class="state"></span>
-        <button class="primary b-start">起動</button><button class="b-stop">停止</button></div>
-        <p class="muted ev"></p><pre class="log">（ログを読み込み中）</pre>`;
-      card.querySelector(".b-start").onclick = () => act(w.name, "start");
-      card.querySelector(".b-stop").onclick = () => act(w.name, "stop");
-      box.appendChild(card);
-    }
-    const st = card.querySelector(".state");
-    st.className = "state s-" + w.state;
-    st.textContent = STATE[w.state] || w.state;
-    card.querySelector(".ev").textContent = (w.event ? w.event : "") + (w.event_time ? "（" + fmtTime(w.event_time) + "）" : "");
-    const b = busy.has(w.name);
-    card.querySelector(".b-start").disabled = b || w.desired > 0;
-    card.querySelector(".b-stop").disabled = b || (w.desired === 0 && w.state === "stopped");
-  }
+function card(w) {
+  let c = document.getElementById("p-" + w.project_id);
+  if (c) return c;
+  c = document.createElement("div");
+  c.className = "card project";
+  c.id = "p-" + w.project_id;
+  c.innerHTML = `<div class="wrow"><h2 class="name"></h2><span class="kind"></span><span class="state"></span>
+      <span class="grow"></span>
+      <button class="primary b-start">起動</button><button class="b-stop">停止</button>
+      <button class="b-log">ログ</button><button class="b-rename">名前</button><button class="b-delete">削除</button></div>
+    <p class="muted ev"></p><pre class="log" hidden>（ログを読み込み中）</pre>`;
+  const id = w.project_id;
+  c.querySelector(".b-start").onclick = () => act(id, "start");
+  c.querySelector(".b-stop").onclick = () => act(id, "stop");
+  c.querySelector(".b-log").onclick = () => {
+    if (openLog.has(id)) openLog.delete(id); else openLog.add(id);
+    c.querySelector(".log").hidden = !openLog.has(id);
+    if (openLog.has(id)) loadLog(id);
+  };
+  c.querySelector(".b-rename").onclick = async () => {
+    const n = prompt("プロジェクトの名前", c.querySelector(".name").textContent);
+    if (n === null) return;
+    try { await watch("project_rename", {project_id: id, name: n}); } catch (e) { alert("名前を変えられませんでした: " + e.message); }
+    refresh();
+  };
+  c.querySelector(".b-delete").onclick = async () => {
+    if (!confirm("「" + c.querySelector(".name").textContent + "」を削除しますか？（動いていれば止めます）")) return;
+    busy.add(id);
+    try { await watch("project_delete", {project_id: id}); c.remove(); openLog.delete(id); }
+    catch (e) { alert("削除できませんでした: " + e.message); }
+    finally { busy.delete(id); refresh(); }
+  };
+  $("list").appendChild(c);
+  return c;
 }
 
-async function act(name, what) {
-  busy.add(name);
-  try { render([(await watch(what, {name})).watcher]); }
+function render(w) {
+  const c = card(w);
+  c.querySelector(".name").textContent = w.name;
+  c.querySelector(".kind").textContent = w.title;
+  const st = c.querySelector(".state");
+  st.className = "state s-" + w.state;
+  st.textContent = STATE[w.state] || w.state;
+  c.querySelector(".ev").textContent = (w.event || "") + (w.event_time ? "（" + fmtTime(w.event_time) + "）" : "") +
+    "　作った人: " + w.user;
+  const b = busy.has(w.project_id);
+  c.querySelector(".b-start").disabled = b || (w.desired > 0 && w.state !== "crashed");
+  c.querySelector(".b-stop").disabled = b || (w.desired === 0 && w.state === "stopped");
+  c.querySelector(".b-delete").disabled = b;
+}
+
+async function act(id, what) {
+  busy.add(id);
+  try { render((await watch(what, {project_id: id})).project); }
   catch (e) { alert((what === "start" ? "起動" : "停止") + "できませんでした: " + e.message); }
-  finally { busy.delete(name); refresh(); }
+  finally { busy.delete(id); refresh(); }
+}
+
+async function loadLog(id) {
+  const pre = document.querySelector("#p-" + id + " .log");
+  if (!pre) return;
+  try {
+    const lines = (await watch("log", {project_id: id, lines: 30})).lines;
+    const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
+    pre.textContent = lines.length ? lines.join("\n") : "（ログはまだありません）";
+    if (atBottom) pre.scrollTop = pre.scrollHeight;
+  } catch (e) { pre.textContent = "（ログを読めませんでした: " + e.message + "）"; }
 }
 
 async function refresh() {
   try {
-    const r = await watch("list");
+    const r = await watch("project_list");
     $("runnerNote").textContent = r.runner === "ecs" ? "AWS の ECS（Fargate）で動かします。起動・停止には 30 秒ほどかかります。"
                                                       : "このサーバの上で、別のプロセスとして動かします（ローカル）。";
-    render(r.watchers);
-    for (const w of r.watchers) {
-      const pre = document.querySelector("#w-" + w.name + " .log");
-      const lines = (await watch("log", {name: w.name, lines: 30})).lines;
-      const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
-      pre.textContent = lines.length ? lines.join("\n") : "（ログはまだありません）";
-      if (atBottom) pre.scrollTop = pre.scrollHeight;
-    }
+    const ids = new Set(r.projects.map((w) => w.project_id));
+    document.querySelectorAll("#list .project").forEach((c) => { if (!ids.has(c.id.slice(2))) c.remove(); });
+    // 新しい順に並べる
+    for (const w of r.projects) { render(w); $("list").appendChild(card(w)); }
+    $("empty").hidden = r.projects.length > 0;
+    for (const id of openLog) if (ids.has(id)) loadLog(id);
   } catch (e) { console.warn(e); }
 }
+
+$("btnCreate").onclick = async () => {
+  try {
+    const r = await watch("project_create", {name: $("newName").value, type: $("newType").value});
+    $("newName").value = "";
+    openLog.add(r.project_id);
+    await refresh();
+    document.querySelector("#p-" + r.project_id + " .log").hidden = false;
+  } catch (e) { alert(e.message === "bad name" ? "名前を入れてください（100 文字まで）" : "作れませんでした: " + e.message); }
+};
+$("newName").addEventListener("keydown", (e) => { if (e.key === "Enter") $("btnCreate").click(); });
 
 (async () => {
   const config = await LBB.mainPage("/html/watch/login.html");
   if (!config || !config.company) return;
+  $("newType").innerHTML = config.types.map((t) => `<option value="${esc(t.type)}">${esc(t.title)}</option>`).join("");
   await refresh();
   setInterval(refresh, 5000);
 })();

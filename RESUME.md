@@ -8,12 +8,15 @@
 
 * **常駐は ECS の Fargate サービス**。ストリームをつなぎっぱなしにするので、最長 15 分の Lambda も、終わりのある
   ジョブ向けの Batch も合わない。サービスにしておけば、落ちても ECS が立ち上げ直す
+  → **同じ日のうちに変えた**: プロジェクトごとに 1 つ動かすため、サービスではなく RunTask のタスクにした
+  （サービスはタスクごとに環境変数を変えられない）。落ちたら画面に「落ちました」と出て、立ち上げ直しは人が押す。
+  自動の立ち上げ直しが要るなら、EventBridge のタスク停止イベントか、定期的に見直す Lambda で RunTask し直す
 * **受信・判定・DB・通知を 1 つのプロセスで**（Fargate だけで完結）。困ったら 1 タスク 2 コンテナ
   （受信と判定、共有ディスクで静止画を渡す）に分ける。判定を作り直しても受信が切れないように
 * **ふだんはデコードしない**。読み捨てて、取り出す時刻のコマだけデコード（下の試作で `grab()` / `retrieve()`）。
   キーフレームから後だけをデコードする形にすれば CPU はさらに少ない
-* **起動・停止のページは Lambda**（lambda_batch_base と同じ作り）。サービスの desiredCount を 1 / 0 にする
-  （`ecs:UpdateService` / `DescribeServices` / `ListTasks` / `DescribeTasks`）。C++ 版も SigV4 で同じ API を呼ぶ。
+* **起動・停止のページは Lambda**（lambda_batch_base と同じ作り）。いまはプロジェクトごとに RunTask / StopTask
+  （`DescribeTasks` で状態、CloudWatch Logs でログ）。C++ 版も SigV4 で同じ API を呼ぶ。
   ページには「動いているか」だけでなく「最後に静止画を取れた時刻」（コンテナが DB に書く）を出す。起動・停止は会社の管理者だけ
 * **コンテナイメージは作らない（方法 1）**: 公開イメージ（`python:3.12-slim` など）＋起動時に S3 から自分の
   バイナリ・スクリプトを持ってくる。lambda_batch_base の Batch と同じ。ローカルでも同じものを子プロセスで動かせる。
@@ -68,38 +71,47 @@ YouTube はデータセンター（AWS）の IP を止めている。cookie を�
 * 公開されている道路カメラの静止画・ストリーム（国や自治体のもの。使ってよい条件を確かめる）
 * 受信だけ手元（YouTube が引ける場所）に置き、静止画を S3 に上げて判定・画面・通知は AWS（ローカルでも動く作りなので形は変わらない）
 
-## 常駐させるものの起動・停止（watch API、2026-12-15、ローカルと AWS で動作確認済み）
+## 常駐させるものをプロジェクトごとに起動・停止（watch API、2026-12-15、ローカルと AWS で動作確認済み）
 
-* API: `POST /api/watch/v0/list` / `start` / `stop` / `log`（C++ `cpp/main/testsv_api_watch.h`、Python
-  `python/testsv_api_watch.py`、同じ応答・同じ fail message）。ログインしていて会社に入っている人が使える
-  （いまは会社を問わず同じものを操作する）。何を常駐させるかは `spec/watchers.json`
-* runner: `ECS_CLUSTER` があれば ECS のサービス `ECS_SERVICE_PREFIX`+名前 の desiredCount を 1/0、ログは
-  CloudWatch Logs `LOG_GROUP_PREFIX`+名前。無ければローカルの子プロセス（`DATA_ROOT/watch/<名前>/` に pid・state.json・log.txt。
-  停止は POSIX は SIGTERM、Windows は TerminateProcess）
-* 画面: `html/watch/login.html`（20 行）と `index.html`。ログインや会社は共通部品 `html/app/app.js`（`LBB.loginPage` /
-  `LBB.mainPage`）。トップ `html/index.html` は常駐の操作と管理者へのリンク
-* テスト: `tests/test_watch.py`（C++ / Python の両方で起動→ログ→二重起動しない→停止→すぐ落ちるもの→失敗系）。
-  ほかに test_oauth_mock / test_html_oauth / test_html_company / test_adapter / test_sigv4（引数に sigv4_cli）。
-  共通の小物は `tests/helpers.py`。Batch を消したあと全部 C++・Python とも PASS
+* ユーザーの要望で「1 アカウントで 1 つ」から**プロジェクトごと**に変えた（lambda_batch_base のプロジェクトと同じく会社で共有）。
+  API・状態・runner の説明は `python/testsv_api_watch.py` の先頭（C++ `cpp/main/testsv_api_watch.h` も同じ文）
+* `/api/watch/v0/config|project_create|project_list|project_rename|project_delete|start|stop|log`。
+  状態に crashed（動かしておくはずが止まっている。自動では立ち上げ直さない）を足した
+* 表は `watch_project`（lambda_batch_base から来た `project` 表とぶつからない名前）。C++ のモデルは `cpp/models/watch.ddl` →
+  `model_watch.h`（`make_header.sh`）、Python は `python/model_watch.py`
+* ecs: プロジェクトごとに RunTask（startedBy = project_id、環境変数 PROJECT_ID / PROJECT_NAME を上書き）、停止は StopTask、
+  状態は DB の task（ARN）を DescribeTasks。ログは `LOG_GROUP_PREFIX+種類` の `種類/種類/タスク ID` を GetLogEvents。
+  ECS の「サービス」はやめた（サービスはタスクごとに環境変数を変えられないため）。そのぶん落ちても自動では立ち上がらない
+* local: プロジェクトごとに子プロセス、pid は DB、ログは `DATA_ROOT/watch/<project_id>/log.txt`。Windows の C++ は
+  Unicode の環境ブロック（CreateProcessW）で日本語のプロジェクト名を渡す
+* テスト: `tests/test_watch.py`（2 つ同時・それぞれのログ・片方停止・名前変更・動いているものの削除・すぐ落ちる／あとで落ちる・
+  ほかの会社から見えない・失敗系）、`tests/test_watch_ui.py`（同じことを画面で）。どちらも C++・Python とも PASS
+* 画面: `html/watch/index.html`（新しいプロジェクト・一覧・起動/停止/ログ/名前/削除、5 秒ごとに更新）。ログは開いたものだけ読む
+* 共通部品は `html/app/app.js`、クライアントは `client/swb_client.{py,hpp}`、テストの小物は `tests/helpers.py`
 * ビルド: `sh tools/build_lowpri.sh [ターゲット]`（優先度を下げて VS 2022 で）
-* 中身は試し用の計算（`demo/compute/compute_worker.py`: 円周率の桁と素数、10 秒おきにログ。SIGTERM で終わる）
+* 中身は試し用の計算（`demo/compute/compute_worker.py`: 最初の行にプロジェクト名と ID、10 秒おきに円周率と素数。SIGTERM で終わる）
 
 ## AWS（2026-12-15 の終わりの形。名前は yomei5-）
 
 * **全部 yomei4 の VPC**（ユーザーの判断。RDS が yomei4 の VPC にあるため）。yomei5 の VPC、確認用の Lambda
   （yomei5-yt-probe、yomei5-control）とそのロール（yomei5-lambda-role）は消した
 * サーバ: Python 版 `yomei5-app`、C++ 版 `yomei5-app-2`（どちらも関数 URL、yomei4 のプライベートサブネット、
-  NAT で外へ）。ロール `yomei5-app-role`（VPC アクセス、ECS の UpdateService/DescribeServices を yomei5-cluster のサービスに、
-  Logs の読み取りを /yomei5/*）。環境変数に `ECS_CLUSTER=yomei5-cluster` `ECS_SERVICE_PREFIX=yomei5-` `LOG_GROUP_PREFIX=/yomei5/`
+  NAT で外へ）。ロール `yomei5-app-role`（下の権限）
 * DB: lambda_batch_base と同じ RDS の中の別の DB `yomei5`（VPC の中で一度だけ動かす Lambda で CREATE DATABASE、作って消した）
 * 会社 test / ユーザ test（パスワードは lambda_batch_base の test と同じ）。自動テストは別のユーザ autotest
   （test でログインするとユーザーのセッションを追い出すため）。**管理者 root のパスワードは lambda_batch_base の root と同じ**
   （最初は乱数で作ったので、/api/user/v0/update で変えた。環境変数 ADMIN_PASSWORD もそろえた）。autotest のパスワードと環境変数は
   手元の scratchpad の `yomei5_*.local.*`（リポには入れない）
-* ECS: クラスタ `yomei5-cluster`、タスク定義 `yomei5-compute`（`python:3.12-slim`、0.25 vCPU / 512 MB、スクリプトは
-  いまはタスク定義に base64 で埋めている → のちに S3 の _app から）、サービス `yomei5-compute`（最初は 0 台、
-  yomei4 のプライベートサブネット、SG `yomei5-task-sg` は出るだけ）、ログ `/yomei5/compute`（7 日）、実行ロール `yomei5-ecs-exec`
-* 実測（画面から）: 起動を押して動き出すまで 26〜30 秒、最初のログまで 32〜37 秒。停止を押して止まるまで約 40 秒（SIGTERM で終わる）
+* ECS: クラスタ `yomei5-cluster`、タスク定義 `yomei5-compute:3`（`python:3.12-slim`、0.25 vCPU / 512 MB、コンテナ名と
+  stream-prefix は compute、スクリプトはいまはタスク定義に base64 で埋めている → のちに S3 の _app から。スクリプトを
+  変えたら登録し直す）、ログ `/yomei5/compute`（7 日）、実行ロール `yomei5-ecs-exec`。**サービスは消した**（プロジェクトごとの
+  RunTask にしたため）。タスクは yomei4 のプライベートサブネット、SG `yomei5-task-sg`（出るだけ）
+* yomei5-app-role の権限（inline `yomei5-watch`）: RunTask（task-definition/yomei5-*、クラスタ yomei5-cluster のみ）、
+  StopTask / DescribeTasks（task/yomei5-cluster/*）、iam:PassRole（yomei5-ecs-exec を ecs-tasks に）、logs:GetLogEvents（/yomei5/*）。
+  環境変数は `ECS_CLUSTER` `ECS_TASK_PREFIX=yomei5-` `ECS_SUBNETS` `ECS_SECURITY_GROUPS` `LOG_GROUP_PREFIX=/yomei5/`
+  （Batch の環境変数は消した）
+* 実測（画面から、プロジェクト 2 つ同時）: 起動を押して両方動き出すまで約 25 秒、ログに進み具合まで約 40 秒。
+  停止を押して止まるまで約 40 秒（SIGTERM で終わり exit 0）。C++ 版・Python 版とも同じ
 * zip は `deploy/lambda/package.sh` をこのリポで（`spec/watchers.json` も入れるようにした）。C++ は WSL で
   `toolchain-x86_64.cmake`、`-DUSE_MYSQL=ON`
 
