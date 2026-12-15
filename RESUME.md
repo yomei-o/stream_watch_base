@@ -85,7 +85,8 @@ YouTube はデータセンター（AWS）の IP を止めている。cookie を�
   Logs の読み取りを /yomei5/*）。環境変数に `ECS_CLUSTER=yomei5-cluster` `ECS_SERVICE_PREFIX=yomei5-` `LOG_GROUP_PREFIX=/yomei5/`
 * DB: lambda_batch_base と同じ RDS の中の別の DB `yomei5`（VPC の中で一度だけ動かす Lambda で CREATE DATABASE、作って消した）
 * 会社 test / ユーザ test（パスワードは lambda_batch_base の test と同じ）。自動テストは別のユーザ autotest
-  （test でログインするとユーザーのセッションを追い出すため）。管理者 root・autotest のパスワードと環境変数は
+  （test でログインするとユーザーのセッションを追い出すため）。**管理者 root のパスワードは lambda_batch_base の root と同じ**
+  （最初は乱数で作ったので、/api/user/v0/update で変えた。環境変数 ADMIN_PASSWORD もそろえた）。autotest のパスワードと環境変数は
   手元の scratchpad の `yomei5_*.local.*`（リポには入れない）
 * ECS: クラスタ `yomei5-cluster`、タスク定義 `yomei5-compute`（`python:3.12-slim`、0.25 vCPU / 512 MB、スクリプトは
   いまはタスク定義に base64 で埋めている → のちに S3 の _app から）、サービス `yomei5-compute`（最初は 0 台、
