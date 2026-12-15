@@ -43,7 +43,16 @@
 * 呉服橋: OpenCV で HLS をつなぎっぱなしにして 30 秒おきに 3 枚（1280×720、30 fps）。読み捨ては `grab()`、取り出すコマだけ `retrieve()`
 * 夜の道路の縁（`night_gofukubashi.txt`）は今日の画面にそのまま合った（カメラの向きは当時と同じ）
 
+## ソースは lambda_batch_base から丸ごとコピー（2026-12-15）
+
+lambda_batch_base とはソースを完全に分ける方針（ユーザーの判断）。lambda_batch_base の c3eb379 の全部
+（サーバ、画面、テスト、deploy、Batch のデモの車番・3D マップ）をコピーした。元の README / RESUME は
+`docs/base_README.md` / `docs/base_RESUME.md`。**コピーしただけで、ここでのビルドとテストはまだ**。
+要らない Batch のデモを消すかどうかは、作りながら決める。
+
 ## 次にやること（2026-12-16〜）
+
+0. コピーしたものがここでビルドでき、テストが通ることを確かめる
 
 1. 判定のプロセス（C++）: 静止画 → traffic_jam.hpp ＋ vehicle_det → 道路ごとの値と判定。昼夜で設定を切り替える
    （時刻か画面の明るさで）。Python 版も
