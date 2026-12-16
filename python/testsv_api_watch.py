@@ -18,6 +18,8 @@ POST /api/watch/v0/log             {"project_id", "lines": 1〜200（既定 30�
         "state": stopped | starting | running | stopping | crashed（動かしておくはずが止まっている）,
         "desired": 0/1, "running": 0/1, "event", "event_time"}
 動かすものには環境変数 PROJECT_ID と PROJECT_NAME を渡す。
+落ちたときの立て直しは種類の restart（ECS の restartPolicy と同じ意味）。ecs はタスク定義の restartPolicy に同じ値を書いて
+ECS が同じタスクの中で立て直す。local はこのサーバが子を見張って同じ決まりで立て直す。
 
 runner（ECS_CLUSTER があれば ecs、無ければ local）:
   ecs   Fargate のタスクをプロジェクトごとに 1 つ立てる（RunTask、startedBy = project_id）。タスク定義は
@@ -33,12 +35,13 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 import app_common as app
 import aws_client as awsc
 import model_watch
-from database import engine
+from database import SessionLocal, engine
 from testsv_api_common import data_root, fail, make, who
 from fastapi import APIRouter
 
@@ -66,10 +69,6 @@ def watchers_spec():
             print("watch: spec/watchers.json not found", file=sys.stderr)
             _SPEC = {"watchers": {}}
     return _SPEC
-
-
-def runner():
-    return "ecs" if app.env("ECS_CLUSTER") else "local"
 
 
 def runner():
@@ -139,13 +138,7 @@ def pid_alive(pid):
         ok = k.GetExitCodeProcess(h, ctypes.byref(code))
         k.CloseHandle(h)
         return bool(ok) and code.value == 259  # STILL_ACTIVE
-    try:
-        if os.waitpid(pid, os.WNOHANG)[0] == pid:  # 自分の子で、もう終わっていた
-            return False
-    except ChildProcessError:
-        pass
-    except OSError:
-        pass
+    # 自分の子の後始末（waitpid）は見張りのスレッドだけがする（終了コードを取るため）。ここでは覗くだけ
     try:
         os.kill(pid, 0)
         return True
@@ -159,15 +152,29 @@ def local_command(spec):
     return [str(a).replace("{python}", py).replace("{root}", root) for a in spec.get("local", [])]
 
 
-def local_start(row, spec):
-    """起動できなければ fail の message、できれば空文字"""
-    if pid_alive(task_pid(row)):
-        return ""
+def restart_policy(spec):
+    """spec の restart（ECS の restartPolicy と同じ意味）→ (enabled, ignored_exit_codes, restart_attempt_period 秒)"""
+    r = spec.get("restart") if isinstance(spec.get("restart"), dict) else {}
+    codes = [c for c in r.get("ignored_exit_codes", []) if isinstance(c, int) and not isinstance(c, bool)] \
+        if isinstance(r.get("ignored_exit_codes"), list) else []
+    period = r.get("restart_attempt_period", 300)
+    if not isinstance(period, int) or isinstance(period, bool) or period < 0:
+        period = 300
+    return r.get("enabled") is True, codes, period
+
+
+def exit_code_of(rc):
+    """シグナルで終わったものは 128 + シグナル番号（C++ 版・シェルと同じ）"""
+    return 128 - rc if rc < 0 else rc
+
+
+def spawn(project_id, env, spec):
+    """子プロセスを立てる。(Popen, "") か (None, fail の message)"""
     args = local_command(spec)
     if not args:
-        return "no local command for " + row.type
-    os.makedirs(wdir(row.project_id), exist_ok=True)
-    log = open(os.path.join(wdir(row.project_id), "log.txt"), "ab")
+        return None, "no local command"
+    os.makedirs(wdir(project_id), exist_ok=True)
+    log = open(os.path.join(wdir(project_id), "log.txt"), "ab")
     kw = {}
     if os.name == "nt":
         kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000  # CREATE_NO_WINDOW
@@ -175,22 +182,96 @@ def local_start(row, spec):
         kw["start_new_session"] = True
     try:
         pr = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                              env=dict(os.environ, **project_env(row)), **kw)
+                              env=dict(os.environ, **env), **kw)
     except OSError:
+        return None, "cannot start: " + args[0]
+    finally:
         log.close()
-        return "cannot start: " + args[0]
-    log.close()
-    row.task = str(pr.pid)
+    return pr, ""
+
+
+# ---- 見張り: 子プロセスが終わったら、restart の決まりで立て直す（ECS の restartPolicy と同じ決まり）----
+# 立て直すのは: 止める操作をしていない、プロジェクトが「動かしておく」のまま、終了コードが ignored_exit_codes に無い、
+# restart_attempt_period 秒以上動いていた。立て直さないときは event に終了コードを書く（画面は crashed になる）。
+# 見張るのはこのサーバが立てた子だけ（サーバを立て直す前から動いているものは立て直さない）。
+
+class Monitor:
+    def __init__(self):
+        self.stop = False   # 止める操作をした
+
+
+_MON_LOCK = threading.Lock()
+_MONITORS = {}   # project_id → Monitor
+
+
+def start_monitor(project_id, pr, spec, started):
+    m = Monitor()
+    with _MON_LOCK:
+        old = _MONITORS.get(project_id)
+        if old:
+            old.stop = True
+        _MONITORS[project_id] = m
+    threading.Thread(target=watch_child, args=(project_id, pr, spec, m, started), daemon=True).start()
+
+
+def watch_child(project_id, pr, spec, m, t0):
+    """t0: 子を立てた時刻（どれだけ動いたかはここから数える）"""
+    enabled, ignored, period = restart_policy(spec)
+    while True:
+        code = exit_code_of(pr.wait())
+        ran = time.time() - t0
+        db = SessionLocal()
+        try:
+            row = db.query(WP).filter(WP.project_id == project_id, WP.status == "active").first()
+            if m.stop or row is None or not row.desired or row.task != str(pr.pid):
+                return
+            if not enabled or code in ignored or ran < period:
+                set_event(row, "exited (code %d)" % code)
+                db.commit()
+                return
+            started_at = time.time()
+            nxt, err = spawn(project_id, project_env(row), spec)
+            if nxt is None:
+                set_event(row, err)
+                db.commit()
+                return
+            row.task = str(nxt.pid)
+            set_event(row, "restarted after exit %d (pid %d)" % (code, nxt.pid))
+            db.commit()
+            print("watch: restart %s after exit %d" % (project_id, code), file=sys.stderr)
+            pr, t0 = nxt, started_at
+        except Exception as e:
+            print("watch: monitor %s: %s" % (project_id, e), file=sys.stderr)
+            return
+        finally:
+            db.close()
+
+
+def local_start(row, spec):
+    """起動できなければ fail の message、できれば空文字"""
+    if pid_alive(task_pid(row)):
+        return ""
+    if not local_command(spec):
+        return "no local command for " + row.type
     t0 = time.time()
+    pr, err = spawn(row.project_id, project_env(row), spec)
+    if pr is None:
+        return err
+    row.task = str(pr.pid)
     while time.time() - t0 < LOCAL_START_WAIT:
         if pr.poll() is not None:
-            return "exited right after start (code %s)" % pr.returncode
+            return "exited right after start (code %d)" % exit_code_of(pr.returncode)
         time.sleep(0.1)
     set_event(row, "started (pid %d)" % pr.pid)
+    start_monitor(row.project_id, pr, spec, t0)
     return ""
 
 
 def local_stop(row):
+    with _MON_LOCK:
+        m = _MONITORS.get(row.project_id)
+    if m:
+        m.stop = True   # 止めたものは見張りが立て直さない
     pid = task_pid(row)
     if not pid_alive(pid):
         return ""

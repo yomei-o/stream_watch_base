@@ -3,7 +3,8 @@
     python tests/test_watch.py [--build build/Release] [--only cpp]
 
 プロジェクトを 2 つ作って同時に起動（計算のコンテナと同じスクリプト）→ それぞれのログ → 二重起動しない →
-片方だけ停止 → 名前の変更 → 動いているものを削除 → すぐ落ちる／あとで落ちる（crashed）→ ほかの会社から見えない → 失敗系。サーバはこのスクリプトが起動して、終わったら自分で止める（起動したプロセスだけ）。
+片方だけ停止 → 名前の変更 → 動いているものを削除 → すぐ落ちる／あとで落ちる（crashed）→ 立て直し（restart の決まり:
+立て直す・短すぎて立て直さない・終了コード 0 は立て直さない・止めたら立て直さない）→ ほかの会社から見えない → 失敗系。サーバはこのスクリプトが起動して、終わったら自分で止める（起動したプロセスだけ）。
 """
 import argparse
 import json
@@ -34,6 +35,17 @@ def wait_state(c, pid, want, timeout):
     raise AssertionError("%s did not become %s (last %r)" % (pid, want, w))
 
 
+def wait_event(c, pid, prefix, timeout=10):
+    """プロセスが終わってから、見張りが event を書くまでの少しの間を待つ"""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        w = find(c, pid)
+        if w["event"].startswith(prefix):
+            return w
+        time.sleep(0.3)
+    return find(c, pid)
+
+
 def wait_log(c, pid, word, timeout=20):
     t0, lines = time.time(), []
     while time.time() - t0 < timeout:
@@ -57,7 +69,7 @@ def scenario(base, workdir):
     expect_fail(lambda: Client(base).watch("config"), "not logged in")
     cf = alice.config()
     check(cf["user"] == "alice" and cf["company"] == {"id": co, "name": "会社A"} and cf["runner"] == "local", cf)
-    check([t["type"] for t in cf["types"]] == ["compute", "crash", "die"] and
+    check([t["type"] for t in cf["types"]] == ["compute", "crash", "die", "die0", "revive"] and
           cf["types"][0]["title"] == "計算（円周率と素数）", cf["types"])
     nobody = make_user(root, base, "nobody", "")
     cf = nobody.config()   # 会社に入っていなくても答える（画面が案内を出す）
@@ -122,10 +134,34 @@ def scenario(base, workdir):
     check(w["state"] == "stopped" and w["desired"] == 0 and "exited right after start" in w["event"], "crash %r" % w)
     pd = alice.watch("project_create", name="あとで落ちる", type="die")["project_id"]
     alice.watch("start", project_id=pd)
-    w = wait_state(alice, pd, "crashed", 15)
-    check(w["desired"] == 1 and w["running"] == 0, "crashed %r" % w)
+    wait_state(alice, pd, "crashed", 15)
+    w = wait_event(alice, pd, "exited")
+    check(w["desired"] == 1 and w["running"] == 0 and w["event"] == "exited (code 2)", "crashed %r" % w)
     alice.watch("stop", project_id=pd)
     check(find(alice, pd)["state"] == "stopped", "crashed then stopped")
+    pz = alice.watch("project_create", name="あとで終わる", type="die0")["project_id"]
+    alice.watch("start", project_id=pz)
+    wait_state(alice, pz, "crashed", 15)
+    w = wait_event(alice, pz, "exited")
+    check(w["event"] == "exited (code 0)", "exit 0 is not restarted %r" % w)
+
+    # 立て直し: 3 秒で落ちて、2 秒動いていたので立て直される（pid が変わる）→ 止めたらもう立て直さない
+    pr_ = alice.watch("project_create", name="立て直される", type="revive")["project_id"]
+    alice.watch("start", project_id=pr_)
+    t0 = time.time()
+    while "restarted after exit 2" not in find(alice, pr_)["event"] and time.time() - t0 < 20:
+        time.sleep(0.5)
+    w = find(alice, pr_)
+    check("restarted after exit 2" in w["event"] and w["state"] == "running" and w["desired"] == 1, "restarted %r" % w)
+    runs = [x for x in alice.watch("log", project_id=pr_)["lines"] if x == "run " + pr_]
+    check(len(runs) >= 2, "ran again %r" % runs)
+    alice.watch("stop", project_id=pr_)
+    check(wait_state(alice, pr_, "stopped", 10)["desired"] == 0, "stopped")
+    n = len([x for x in alice.watch("log", project_id=pr_)["lines"] if x.startswith("run ")])
+    time.sleep(5)
+    w = find(alice, pr_)
+    m = len([x for x in alice.watch("log", project_id=pr_)["lines"] if x.startswith("run ")])
+    check(w["state"] == "stopped" and m == n, "not restarted after stop %r %d %d" % (w, n, m))
 
     # 失敗系
     expect_fail(lambda: alice.watch("project_create", name="x", type="nothing"), "bad type")
@@ -154,8 +190,19 @@ def main():
             with open(os.path.join(ROOT, "spec", "watchers.json"), encoding="utf-8") as f:
                 spec = json.load(f)
             spec["watchers"]["crash"] = {"title": "すぐ落ちる", "local": ["{python}", "-c", "import sys; sys.exit(3)"]}
-            spec["watchers"]["die"] = {"title": "あとで落ちる",
+            R = lambda period, ignored=(): {"enabled": True, "ignored_exit_codes": list(ignored),
+                                            "restart_attempt_period": period}
+            spec["watchers"]["crash"]["restart"] = R(1)   # すぐ落ちるものは起動の時点で失敗（立て直さない）
+            # 4 秒で落ちる。10 秒動かないと立て直さない → crashed
+            spec["watchers"]["die"] = {"title": "あとで落ちる", "restart": R(10),
                                        "local": ["{python}", "-c", "import sys, time; time.sleep(4); sys.exit(2)"]}
+            # 3 秒で終了コード 0。0 は立て直さない → crashed
+            spec["watchers"]["die0"] = {"title": "あとで終わる", "restart": R(1, [0]),
+                                        "local": ["{python}", "-c", "import sys, time; time.sleep(3); sys.exit(0)"]}
+            # 3 秒で落ちる。2 秒動けば立て直す → 何度も立て直される
+            spec["watchers"]["revive"] = {"title": "立て直される", "restart": R(2),
+                                          "local": ["{python}", "-u", "-c", "import os, sys, time; "
+                                                    "print('run', os.environ['PROJECT_ID']); time.sleep(3); sys.exit(2)"]}
             sp = os.path.join(wd, "watchers.json")
             with open(sp, "w", encoding="utf-8") as f:
                 json.dump(spec, f, ensure_ascii=False)

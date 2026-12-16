@@ -9,8 +9,15 @@
 * **常駐は ECS の Fargate サービス**。ストリームをつなぎっぱなしにするので、最長 15 分の Lambda も、終わりのある
   ジョブ向けの Batch も合わない。サービスにしておけば、落ちても ECS が立ち上げ直す
   → **同じ日のうちに変えた**: プロジェクトごとに 1 つ動かすため、サービスではなく RunTask のタスクにした
-  （サービスはタスクごとに環境変数を変えられない）。落ちたら画面に「落ちました」と出て、立ち上げ直しは人が押す。
-  自動の立ち上げ直しが要るなら、EventBridge のタスク停止イベントか、定期的に見直す Lambda で RunTask し直す
+  （サービスはタスクごとに環境変数を変えられない）。
+  → **12-16: 落ちたら立て直す**のはコンテナの restartPolicy（ユーザーが 3 案から選んだ「1」）。タスク定義に書くと、
+  RunTask のタスクでも ECS が**同じタスクの中で**コンテナを立て直す（タスク ID もログのストリームも変わらない）。
+  決まりは種類ごとに `spec/watchers.json` の `restart`（enabled / ignored_exit_codes / restart_attempt_period）に書き、
+  タスク定義にも同じ値を入れる（RunTask の overrides では変えられないので、プロジェクトごとのオン・オフは種類を分ける）。
+  ローカルはサーバが子を見張って同じ決まりで立て直す（C++ / Python とも。見張るのはそのサーバが立てた子だけ）。
+  拾えないもの: タスクごと止まったとき（Fargate の入れ替えなど）と、restart_attempt_period より早く落ちたもの →
+  通知を作るときに EventBridge のタスク停止イベント＋Lambda で（案 3）。DescribeTasks に立て直しの回数は出ない
+  （ログに 2 つめの「start:」が出る）
 * **受信・判定・DB・通知を 1 つのプロセスで**（Fargate だけで完結）。困ったら 1 タスク 2 コンテナ
   （受信と判定、共有ディスクで静止画を渡す）に分ける。判定を作り直しても受信が切れないように
 * **ふだんはデコードしない**。読み捨てて、取り出す時刻のコマだけデコード（下の試作で `grab()` / `retrieve()`）。
@@ -102,7 +109,7 @@ YouTube はデータセンター（AWS）の IP を止めている。cookie を�
   （test でログインするとユーザーのセッションを追い出すため）。**管理者 root のパスワードは lambda_batch_base の root と同じ**
   （最初は乱数で作ったので、/api/user/v0/update で変えた。環境変数 ADMIN_PASSWORD もそろえた）。autotest のパスワードと環境変数は
   手元の scratchpad の `yomei5_*.local.*`（リポには入れない）
-* ECS: クラスタ `yomei5-cluster`、タスク定義 `yomei5-compute:3`（`python:3.12-slim`、0.25 vCPU / 512 MB、コンテナ名と
+* ECS: クラスタ `yomei5-cluster`、タスク定義 `yomei5-compute:4`（`python:3.12-slim`、0.25 vCPU / 512 MB、コンテナ名と
   stream-prefix は compute、スクリプトはいまはタスク定義に base64 で埋めている → のちに S3 の _app から。スクリプトを
   変えたら登録し直す）、ログ `/yomei5/compute`（7 日）、実行ロール `yomei5-ecs-exec`。**サービスは消した**（プロジェクトごとの
   RunTask にしたため）。タスクは yomei4 のプライベートサブネット、SG `yomei5-task-sg`（出るだけ）
@@ -110,6 +117,10 @@ YouTube はデータセンター（AWS）の IP を止めている。cookie を�
   StopTask / DescribeTasks（task/yomei5-cluster/*）、iam:PassRole（yomei5-ecs-exec を ecs-tasks に）、logs:GetLogEvents（/yomei5/*）。
   環境変数は `ECS_CLUSTER` `ECS_TASK_PREFIX=yomei5-` `ECS_SUBNETS` `ECS_SECURITY_GROUPS` `LOG_GROUP_PREFIX=/yomei5/`
   （Batch の環境変数は消した）
+* 立て直しの確認（12-16）: 試し用のタスク定義（restartAttemptPeriod 60）で `CRASH_AFTER=70` → 70 秒で終了コード 1、
+  約 9 秒後に同じタスクの中で 2 回目の「start:」、タスクはずっと RUNNING。StopTask では SIGTERM → exit 0 で立て直さず STOPPED。
+  本番は `yomei5-compute:4`（restartAttemptPeriod 300、ignoredExitCodes [0]）。試し用の定義は消した
+* 計算スクリプトは環境変数 `CRASH_AFTER` 秒で、わざと終了コード 1 で終わる（立て直しの試し用。無ければ止めるまで動く）
 * 実測（画面から、プロジェクト 2 つ同時）: 起動を押して両方動き出すまで約 25 秒、ログに進み具合まで約 40 秒。
   停止を押して止まるまで約 40 秒（SIGTERM で終わり exit 0）。C++ 版・Python 版とも同じ
 * zip は `deploy/lambda/package.sh` をこのリポで（`spec/watchers.json` も入れるようにした）。C++ は WSL で

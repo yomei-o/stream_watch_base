@@ -18,6 +18,8 @@
 //         "state": stopped | starting | running | stopping | crashed（動かしておくはずが止まっている）,
 //         "desired": 0/1, "running": 0/1, "event", "event_time"}
 // 動かすものには環境変数 PROJECT_ID と PROJECT_NAME を渡す。
+// 落ちたときの立て直しは種類の restart（ECS の restartPolicy と同じ意味）。ecs はタスク定義の restartPolicy に同じ値を書いて
+// ECS が同じタスクの中で立て直す。local はこのサーバが子を見張って同じ決まりで立て直す。
 //
 // runner（ECS_CLUSTER があれば ecs、無ければ local）:
 //   ecs   Fargate のタスクをプロジェクトごとに 1 つ立てる（RunTask、startedBy = project_id）。タスク定義は
@@ -29,8 +31,13 @@
 #ifndef API_WATCH_H_
 #define API_WATCH_H_
 
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <thread>
 
 #ifdef _WIN32
@@ -98,8 +105,7 @@ inline bool pid_alive(long pid)
     CloseHandle(h);
     return ok && code == STILL_ACTIVE;
 #else
-    int st = 0;
-    if (waitpid((pid_t)pid, &st, WNOHANG) == (pid_t)pid) return false;  // 自分の子で、もう終わっていた
+    // 自分の子の後始末（waitpid）は見張りのスレッドだけがする（終了コードを取るため）。ここでは覗くだけ
     return kill((pid_t)pid, 0) == 0;
 #endif
 }
@@ -295,18 +301,45 @@ inline std::wstring env_block(const std::map<std::string, std::string>& extra)
 }
 #endif
 
-// 起動できなければ fail の message、できれば空。r.task に pid を入れる
-inline std::string local_start(Row& r, const json& spec)
+// spec の restart（ECS の restartPolicy と同じ意味）
+struct RestartPolicy {
+    bool enabled = false;
+    std::vector<int> ignored;
+    int period = 300;  // restart_attempt_period（秒）
+};
+
+inline RestartPolicy restart_policy(const json& spec)
 {
-    if (pid_alive(task_pid(r))) return "";
-    auto args = local_command(spec);
-    if (args.empty()) return "no local command for " + r.type;
-    std::error_code ec;
-    fs::create_directories(wdir(r.project_id), ec);
-    fs::path logp = wdir(r.project_id) / "log.txt";
+    RestartPolicy o;
+    if (!spec.contains("restart") || !spec["restart"].is_object()) return o;
+    const json& r = spec["restart"];
+    o.enabled = r.contains("enabled") && r["enabled"].is_boolean() && r["enabled"].get<bool>();
+    if (r.contains("ignored_exit_codes") && r["ignored_exit_codes"].is_array())
+        for (auto& c : r["ignored_exit_codes"])
+            if (c.is_number_integer()) o.ignored.push_back(c.get<int>());
+    if (r.contains("restart_attempt_period") && r["restart_attempt_period"].is_number_integer() &&
+        r["restart_attempt_period"].get<long long>() >= 0)
+        o.period = (int)r["restart_attempt_period"].get<long long>();
+    return o;
+}
+
+// 立てた子プロセス
+struct Child {
     long pid = 0;
-    int exit_code = -1000;  // すぐ落ちたときの終了コード（落ちていなければ -1000）
-    auto envs = project_env(r);
+#ifdef _WIN32
+    HANDLE h = nullptr;
+#endif
+};
+
+// 子プロセスを立てる。失敗なら fail の message
+inline std::string spawn(const std::string& project_id, const std::map<std::string, std::string>& envs, const json& spec,
+                         Child& out)
+{
+    auto args = local_command(spec);
+    if (args.empty()) return "no local command";
+    std::error_code ec;
+    fs::create_directories(wdir(project_id), ec);
+    fs::path logp = wdir(project_id) / "log.txt";
 #ifdef _WIN32
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     HANDLE log = CreateFileW(logp.wstring().c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -332,19 +365,9 @@ inline std::string local_start(Row& r, const json& spec)
     CloseHandle(log);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!ok) return "cannot start: " + args[0];
-    pid = (long)pi.dwProcessId;
     CloseHandle(pi.hThread);
-    r.task = std::to_string(pid);
-    double t0 = now_sec();
-    while (now_sec() - t0 < LOCAL_START_WAIT) {
-        if (WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0) {
-            DWORD code = 0;
-            GetExitCodeProcess(pi.hProcess, &code);
-            exit_code = (int)code;
-            break;
-        }
-    }
-    CloseHandle(pi.hProcess);
+    out.pid = (long)pi.dwProcessId;
+    out.h = pi.hProcess;
 #else
     int fd = open(logp.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0) return "cannot start: " + args[0];
@@ -386,25 +409,150 @@ inline std::string local_start(Row& r, const json& spec)
         waitpid(p, nullptr, 0);
         return "cannot start: " + args[0];
     }
-    pid = (long)p;
-    r.task = std::to_string(pid);
-    double t0 = now_sec();
-    while (now_sec() - t0 < LOCAL_START_WAIT) {
-        int st = 0;
-        if (waitpid(p, &st, WNOHANG) == p) {
-            exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
+    out.pid = (long)p;
 #endif
-    if (exit_code != -1000) return "exited right after start (code " + std::to_string(exit_code) + ")";
-    set_event(r, "started (pid " + std::to_string(pid) + ")");
+    return "";
+}
+
+// 子が終わるのを待つ（timeout_ms < 0 なら終わるまで）。終わっていれば終了コード（シグナルは 128 + 番号）、まだなら -1000
+inline int wait_child(Child& c, int timeout_ms)
+{
+#ifdef _WIN32
+    if (WaitForSingleObject(c.h, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms) != WAIT_OBJECT_0) return -1000;
+    DWORD code = 0;
+    GetExitCodeProcess(c.h, &code);
+    return (int)code;
+#else
+    int st = 0;
+    if (timeout_ms < 0) {
+        while (waitpid((pid_t)c.pid, &st, 0) < 0)
+            if (errno != EINTR) return -1;
+    } else {
+        double t0 = now_sec();
+        for (;;) {
+            if (waitpid((pid_t)c.pid, &st, WNOHANG) == (pid_t)c.pid) break;
+            if ((now_sec() - t0) * 1000 >= timeout_ms) return -1000;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1);
+#endif
+}
+
+inline void close_child(Child& c)
+{
+#ifdef _WIN32
+    if (c.h) CloseHandle(c.h);
+    c.h = nullptr;
+#endif
+}
+
+// ---- 見張り: 子プロセスが終わったら、restart の決まりで立て直す（ECS の restartPolicy と同じ決まり）----
+// 立て直すのは: 止める操作をしていない、プロジェクトが「動かしておく」のまま、終了コードが ignored_exit_codes に無い、
+// restart_attempt_period 秒以上動いていた。立て直さないときは event に終了コードを書く（画面は crashed になる）。
+// 見張るのはこのサーバが立てた子だけ（サーバを立て直す前から動いているものは立て直さない）。
+
+struct Monitor {
+    std::atomic<bool> stop{false};  // 止める操作をした
+};
+
+inline std::mutex& mon_lock()
+{
+    static std::mutex m;
+    return m;
+}
+inline std::map<std::string, std::shared_ptr<Monitor>>& monitors()
+{
+    static auto* m = new std::map<std::string, std::shared_ptr<Monitor>>();  // 終了時に壊さない
+    return *m;
+}
+
+inline void watch_child(std::string project_id, Child c, json spec, std::shared_ptr<Monitor> m, double t0)
+{
+    RestartPolicy rp = restart_policy(spec);
+    for (;;) {
+        int code = wait_child(c, -1);
+        close_child(c);
+        double ran = now_sec() - t0;
+        db_lock_t lk;
+        try {
+            sql::connection& db = get_sql_connection();
+            const auto tab = test::watch::WatchProject{};
+            Row r;
+            bool found = false;
+            for (const auto& x : db(select(all_of(tab)).from(tab).where(tab.projectId == project_id and tab.status == "active"))) {
+                r = to_row(x);
+                found = true;
+            }
+            if (m->stop || !found || !r.desired || r.task != std::to_string(c.pid)) return;
+            bool ignored = std::find(rp.ignored.begin(), rp.ignored.end(), code) != rp.ignored.end();
+            if (!rp.enabled || ignored || ran < rp.period) {
+                set_event(r, "exited (code " + std::to_string(code) + ")");
+                save_row(db, r);
+                return;
+            }
+            Child next;
+            double started = now_sec();
+            std::string err = spawn(project_id, project_env(r), spec, next);
+            if (!err.empty()) {
+                set_event(r, err);
+                save_row(db, r);
+                return;
+            }
+            r.task = std::to_string(next.pid);
+            set_event(r, "restarted after exit " + std::to_string(code) + " (pid " + std::to_string(next.pid) + ")");
+            save_row(db, r);
+            fprintf(stderr, "watch: restart %s after exit %d\n", project_id.c_str(), code);
+            c = next;
+            t0 = started;
+        } catch (const std::exception& e) {
+            fprintf(stderr, "watch: monitor %s: %s\n", project_id.c_str(), e.what());
+            db_reset_connection();
+            return;
+        }
+    }
+}
+
+inline void start_monitor(const std::string& project_id, const Child& c, const json& spec, double t0)
+{
+    auto m = std::make_shared<Monitor>();
+    {
+        std::lock_guard<std::mutex> g(mon_lock());
+        auto& ms = monitors();
+        auto it = ms.find(project_id);
+        if (it != ms.end()) it->second->stop = true;
+        ms[project_id] = m;
+    }
+    std::thread(watch_child, project_id, c, spec, m, t0).detach();
+}
+
+// 起動できなければ fail の message、できれば空。r.task に pid を入れる
+inline std::string local_start(Row& r, const json& spec)
+{
+    if (pid_alive(task_pid(r))) return "";
+    if (local_command(spec).empty()) return "no local command for " + r.type;
+    double t0 = now_sec();
+    Child c;
+    std::string err = spawn(r.project_id, project_env(r), spec, c);
+    if (!err.empty()) return err;
+    r.task = std::to_string(c.pid);
+    int code = wait_child(c, (int)(LOCAL_START_WAIT * 1000));
+    if (code != -1000) {
+        close_child(c);
+        return "exited right after start (code " + std::to_string(code) + ")";
+    }
+    set_event(r, "started (pid " + std::to_string(c.pid) + ")");
+    start_monitor(r.project_id, c, spec, t0);
     return "";
 }
 
 inline std::string local_stop(const Row& r)
 {
+    {
+        std::lock_guard<std::mutex> g(mon_lock());
+        auto it = monitors().find(r.project_id);
+        if (it != monitors().end()) it->second->stop = true;  // 止めたものは見張りが立て直さない
+    }
     long pid = task_pid(r);
     if (!pid_alive(pid)) return "";
 #ifdef _WIN32

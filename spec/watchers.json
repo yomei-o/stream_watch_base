@@ -1,15 +1,20 @@
 {
   "_comment": [
-    "常駐させるもの（stream_watch_base の watch API で起動・停止する）。C++ / Python のサーバが同じものを読む。",
+    "常駐させるものの種類（stream_watch_base の watch API で、プロジェクトごとに起動・停止する）。C++ / Python のサーバが同じものを読む。",
+    "title: 画面に出す名前。",
     "local: ローカル（ECS_CLUSTER が無いとき）に子プロセスとして動かすコマンド。{python} は環境変数 PYTHON",
     "（無ければ Windows は python、それ以外は python3）、{root} は環境変数 WATCH_ROOT（無ければカレント）に置き換える。",
-    "AWS（ECS_CLUSTER があるとき）は ECS のサービス ECS_SERVICE_PREFIX + 名前 の desiredCount を 1 / 0 にし、",
-    "ログは CloudWatch Logs の LOG_GROUP_PREFIX + 名前 から読む"
+    "restart: 落ちたときに立て直す決まり（ECS の restartPolicy と同じ意味）。enabled、ignored_exit_codes（この終了コードなら",
+    "立て直さない）、restart_attempt_period（これだけ動いてからでないと立て直さない。秒）。ローカルはサーバが見張って同じ決まりで",
+    "立て直す。AWS はタスク定義の restartPolicy に同じ値を書いておく（ECS では 60〜1800 秒）。",
+    "AWS（ECS_CLUSTER があるとき）はタスク定義 ECS_TASK_PREFIX + 種類（コンテナ名と awslogs-stream-prefix は種類）を",
+    "プロジェクトごとに RunTask する"
   ],
   "watchers": {
     "compute": {
       "title": "計算（円周率と素数）",
-      "local": ["{python}", "-u", "{root}/demo/compute/compute_worker.py"]
+      "local": ["{python}", "-u", "{root}/demo/compute/compute_worker.py"],
+      "restart": {"enabled": true, "ignored_exit_codes": [0], "restart_attempt_period": 300}
     }
   }
 }

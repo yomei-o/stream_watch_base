@@ -32,7 +32,12 @@ cand, nprimes, last_prime = 1, 0, 0
 # サーバ（watch API）が PROJECT_ID と PROJECT_NAME を渡す
 print("start: pi digits and primes (project %s %s)" % (os.environ.get("PROJECT_NAME", "-"), os.environ.get("PROJECT_ID", "-")),
       flush=True)
+# 立て直し（restart）を試すため: CRASH_AFTER 秒たったら、わざと終了コード 1 で終わる（無ければ止めるまで動く）
+crash_after = float(os.environ.get("CRASH_AFTER", "0") or 0)
 while not stop:
+    if crash_after and time.time() - t0 >= crash_after:
+        print("crash on purpose after %.0f s (CRASH_AFTER)" % (time.time() - t0), flush=True)
+        sys.exit(1)
     for _ in range(20):
         d = next(digits); nd += 1
         if len(pi) < 30: pi += str(d)
