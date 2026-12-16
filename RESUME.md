@@ -98,6 +98,18 @@ YouTube はデータセンター（AWS）の IP を止めている。cookie を�
 * ビルド: `sh tools/build_lowpri.sh [ターゲット]`（優先度を下げて VS 2022 で）
 * 中身は試し用の計算（`demo/compute/compute_worker.py`: 最初の行にプロジェクト名と ID、10 秒おきに円周率と素数。SIGTERM で終わる）
 
+## ローカルアカウントのログインは社内ネットワークだけ（2026-12-16、バグ修正）
+
+* 前は super / admin だけ IP を見て、一般ユーザ（type=user）は社外からもパスワードでログインできた（バグ）。
+  SafieDev/VoiceIncome-Collab と同じく、`/api/user/v0/login` は**権限にかかわらず**ユーザを調べる前に IP を見る
+  （C++ `testsv_api_user.h`、Python `testsv_api_user.py`）。範囲は今までの `ADMIN_ALLOWED_CIDRS`（名前はそのまま）。
+  Safie アカウント（OAuth）のログインには掛けない
+* 断ったら `{"status":"fail","message":"login is not allowed from this network"}`（無いユーザでも同じ答え）。
+  画面（app.js、admin_login.html）はその旨を出す
+* テスト: `tests/test_login_ip.py`（中から root と一般ユーザが入れる → 同じ DB で外として立て直すと全員断られる）、
+  `test_oauth_mock` は外として立てて、OAuth は通りローカルは断られることも見る。C++・Python とも PASS
+* lambda_batch_base にも同じ直しを入れた
+
 ## AWS（2026-12-15 の終わりの形。名前は yomei5-）
 
 * **全部 yomei4 の VPC**（ユーザーの判断。RDS が yomei4 の VPC にあるため）。yomei5 の VPC、確認用の Lambda
