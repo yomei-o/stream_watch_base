@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ずんだもんと学ぶ stream_watch_base</title>
+<meta name="claude:search" content="ライブカメラをつなぎっぱなしにして見張る stream_watch_base のしくみを、ずんだもんと四国めたんの会話で解説するページ。プロジェクトごとに ECS Fargate のタスクを RunTask で立てる理由、5 つの状態を動かせる図、コンテナの restartPolicy で落ちたら立て直す決まりを試せる欄がある。手元の子プロセスでも同じに動くしくみと、これからやることも説明する。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=M+PLUS+Rounded+1c:wght@400;700;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#ffffff,#0f1a0c);--ink:light-dark(#1c2418,#eaf3e4);--sub:light-dark(#56604f,#a9b8a0);
+--z:light-dark(#8bc34a,#7cb342);--zd:light-dark(#3f6d1c,#b5e08a);--zp:light-dark(#eef7e2,#18280f);
+--road:light-dark(#4a4f55,#3a3f44);--acc:#e8476b;--line:light-dark(#d7e3cc,#2c4020);--card:light-dark(#ffffff,#142210)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.75 "M PLUS Rounded 1c","Hiragino Maru Gothic ProN","Yu Gothic",sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,60px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.in{max-width:1180px;margin:0 auto}
+h1{font-size:clamp(32px,5vw,50px);line-height:1.1;margin:0 0 .4em;font-weight:800}
+h2{font-size:clamp(24px,3.2vw,34px);line-height:1.2;margin:0 0 .6em;font-weight:800}
+h3{font-size:19px;margin:1.2em 0 .3em}
+p{margin:.5em 0}
+a{color:var(--zd)}
+code{font-family:ui-monospace,Consolas,monospace;font-size:.92em;background:var(--zp);padding:1px 5px;border-radius:5px;overflow-wrap:anywhere}
+pre{overflow-x:auto;background:var(--zp);padding:14px;border-radius:12px;font-size:14px;line-height:1.5}
+.hero{background:var(--z);color:#14200c}
+:root[data-theme=dark] .hero{color:#0d1608}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .hero{color:#0d1608}}
+.hero .in{display:grid;grid-template-columns:minmax(0,5fr) auto minmax(0,6fr);gap:clamp(16px,2.5vw,36px);align-items:center}
+.figs{display:flex;align-items:flex-end;align-self:end}
+.figs img{height:clamp(240px,30vw,400px);width:auto;filter:drop-shadow(0 6px 0 rgba(20,32,12,.18))}
+.figs img+img{height:clamp(220px,27vw,360px);margin-left:-18px}
+@media(max-width:1060px){.hero .in{grid-template-columns:minmax(0,1fr) auto}.hero .in>svg{grid-column:1/-1}}
+@media(max-width:560px){.hero .in{grid-template-columns:minmax(0,1fr)}.figs{justify-content:center}.figs img{height:240px}.figs img+img{height:215px}}
+.hero p.lead{font-size:18px;max-width:34em}
+.nav{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
+.nav a{flex:none;background:#14200c;color:#e9f6dc;text-decoration:none;padding:9px 14px;border-radius:99px;font-size:14px;font-weight:700}
+.nav a:focus-visible{outline:3px solid #fff;outline-offset:2px}
+svg text{font-family:inherit}
+.say{display:grid;grid-template-columns:64px minmax(0,1fr);gap:12px;margin:18px 0;align-items:start}
+.say.me{grid-template-columns:minmax(0,1fr) 64px}
+.say.me .who{order:2}
+.who{width:64px;text-align:center;font-size:12px;color:var(--sub);line-height:1.3}
+.who img{width:56px;height:56px;display:block;margin:0 auto 2px;border-radius:50%;border:2px solid var(--z)}
+.say.me .who img{border-color:#e87fb0}
+.bub{background:var(--zp);border-radius:18px;padding:12px 16px;max-width:46em}
+.say.me .bub{background:light-dark(#f1f1ee,#1f241c);justify-self:end}
+.bub b{color:var(--zd)}
+.alt{background:var(--zp)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(18px,3vw,40px);align-items:start}
+@media(max-width:820px){.two{grid-template-columns:minmax(0,1fr)}}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px}
+.alt .panel{border-color:transparent}
+label{font-weight:700;font-size:14px}
+input[type=text]{width:100%;font:inherit;font-size:17px;padding:10px 14px;border-radius:12px;border:2px solid var(--line);background:var(--bg);color:var(--ink);min-height:46px}
+input[type=text]:focus-visible,button:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+button{font:inherit;font-size:14px;font-weight:700;min-height:40px;padding:6px 14px;border-radius:99px;border:2px solid var(--z);background:var(--bg);color:var(--ink);cursor:pointer}
+button[aria-pressed=true]{background:var(--z);color:#14200c}
+.grams{display:flex;flex-wrap:wrap;gap:4px;margin:8px 0;max-height:150px;overflow:auto}
+.g{font-size:13px;padding:2px 7px;border-radius:7px;background:var(--zp);white-space:nowrap}
+.g.n2{background:light-dark(#dcefc6,#25401a)}.g.n3{background:light-dark(#c7e5a4,#2f5520)}
+.g i{font-style:normal;color:var(--sub);font-size:12px;margin-left:4px}
+.row{display:grid;grid-template-columns:8.5em minmax(0,1fr) 4.5em;gap:8px;align-items:center;font-size:14px;margin:5px 0}
+.bar{height:16px;background:light-dark(#edf1e8,#1c2a15);border-radius:6px;overflow:hidden;position:relative}
+.bar span{display:block;height:100%;background:var(--z);border-radius:6px}
+.bar.neg span{background:var(--acc)}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.small{font-size:13.5px;color:var(--sub)}
+.big{font-size:clamp(34px,5vw,52px);font-weight:800;line-height:1;color:var(--zd)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin:18px 0}
+.stats div{padding:14px 0;border-top:3px solid var(--z)}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-top:14px}
+.steps>div{background:var(--card);border-radius:16px;padding:16px;border:1px solid var(--line)}
+.steps b.t{display:block;font-size:18px;margin-bottom:4px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14.5px}
+th,td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th:first-child,td:first-child{text-align:left;white-space:normal}
+th{font-size:13px;color:var(--sub);font-weight:700}
+.hl{color:var(--acc);font-weight:800}
+.wrap th,.wrap td{white-space:normal;text-align:left}
+footer{font-size:13.5px;color:var(--sub)}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+.car{transition:transform .35s}
+</style>
+</head>
+<body>
+
+<header class="band hero">
+ <div class="in">
+  <div>
+   <h1>ずっと見張る番人を、プロジェクトごとに 1 人ずつ立てるのだ</h1>
+   <p class="lead"><a href="https://github.com/yomei-o/stream_watch_base" style="color:#14200c">stream_watch_base</a> は、<b>ライブカメラをつなぎっぱなしにして、決まった間隔で静止画を取り出して解析し、変わったら知らせる</b>しくみの土台なのだ。起動と停止の画面は Lambda、見張り役は Fargate のタスク。C++ 版と Python 版のサーバがあって、手元でも同じに動くのだ。</p>
+   <nav class="nav">
+    <a href="#why">なぜ Fargate</a><a href="#task">プロジェクトごと</a><a href="#state">状態</a><a href="#restart">落ちたら</a><a href="#local">手元でも</a><a href="#next">これから</a>
+   </nav>
+  </div>
+  <div class="figs"><img src="img/zun_suit.webp" alt="スーツ姿でクリップボードを持つずんだもん" width="351" height="760"><img src="img/metan.webp" alt="四国めたん" width="284" height="760"></div>
+  <svg viewBox="0 0 560 300" role="img" aria-label="全体図：画面から Lambda に起動を頼むと、プロジェクトごとに Fargate のタスクが 1 つずつ立ち、それぞれがカメラを見張る">
+   <defs><marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#14200c"/></marker><marker id="ar3" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="20" markerHeight="20" orient="auto"><path d="M0 0L10 5L0 10z" fill="#e8476b"/></marker></defs>
+   <rect x="0" y="0" width="560" height="300" rx="22" fill="#e9f6dc"/>
+   <g transform="translate(20,40)">
+    <rect width="120" height="92" rx="10" fill="#fff" stroke="#14200c" stroke-width="3"/>
+    <rect x="12" y="14" width="96" height="22" rx="5" fill="#e9f6dc"/><text x="20" y="30" font-size="12" font-weight="700" fill="#14200c">竹橋</text><rect x="74" y="18" width="28" height="14" rx="7" fill="#3f6d1c"/>
+    <rect x="12" y="42" width="96" height="22" rx="5" fill="#e9f6dc"/><text x="20" y="58" font-size="12" font-weight="700" fill="#14200c">呉服橋</text><rect x="74" y="46" width="28" height="14" rx="7" fill="#3f6d1c"/>
+    <text x="60" y="84" text-anchor="middle" font-size="13" font-weight="700" fill="#14200c">画面</text>
+   </g>
+   <rect x="20" y="186" width="120" height="58" rx="12" fill="#3f6d1c"/>
+   <text x="80" y="211" text-anchor="middle" font-size="16" font-weight="800" fill="#fff">Lambda</text>
+   <text x="80" y="232" text-anchor="middle" font-size="12" fill="#e9f6dc">C++ か Python</text>
+   <path d="M80 134 V178" stroke="#14200c" stroke-width="3" marker-end="url(#ar)"/>
+   <text x="88" y="162" font-size="12" font-weight="700" fill="#14200c">起動</text>
+   <path d="M142 214 C190 214 190 100 232 96" fill="none" stroke="#14200c" stroke-width="3" marker-end="url(#ar)"/>
+   <path d="M142 216 C200 216 200 200 232 196" fill="none" stroke="#14200c" stroke-width="3" marker-end="url(#ar)"/>
+   <text x="150" y="262" font-size="12" font-weight="700" fill="#14200c">RunTask（プロジェクトごと）</text>
+   <g transform="translate(238,62)">
+    <rect width="150" height="66" rx="12" fill="#fff" stroke="#14200c" stroke-width="3"/>
+    <text x="75" y="26" text-anchor="middle" font-size="14" font-weight="800" fill="#14200c">Fargate タスク</text>
+    <text x="75" y="48" text-anchor="middle" font-size="12" fill="#14200c">PROJECT_NAME=竹橋</text>
+   </g>
+   <g transform="translate(238,162)">
+    <rect width="150" height="66" rx="12" fill="#fff" stroke="#14200c" stroke-width="3"/>
+    <text x="75" y="26" text-anchor="middle" font-size="14" font-weight="800" fill="#14200c">Fargate タスク</text>
+    <text x="75" y="48" text-anchor="middle" font-size="12" fill="#14200c">PROJECT_NAME=呉服橋</text>
+   </g>
+   <g transform="translate(450,70)"><rect width="80" height="50" rx="8" fill="#4a4f55"/><circle cx="40" cy="25" r="14" fill="#9fd3f5"/><circle cx="40" cy="25" r="6" fill="#14200c"/></g>
+   <g transform="translate(450,170)"><rect width="80" height="50" rx="8" fill="#4a4f55"/><circle cx="40" cy="25" r="14" fill="#9fd3f5"/><circle cx="40" cy="25" r="6" fill="#14200c"/></g>
+   <path d="M444 95 H394" stroke="#e8476b" stroke-width="5" marker-end="url(#ar3)"/>
+   <path d="M444 195 H394" stroke="#e8476b" stroke-width="5" marker-end="url(#ar3)"/>
+   <text x="490" y="146" text-anchor="middle" font-size="12" font-weight="700" fill="#14200c">ライブカメラ</text>
+   <text x="490" y="262" text-anchor="middle" font-size="12" font-weight="700" fill="#14200c">つなぎっぱなし</text>
+  </svg>
+ </div>
+</header>
+
+<section class="band" id="why">
+ <div class="in">
+  <h2>つなぎっぱなしだから、Lambda でも Batch でもないのだ</h2>
+  <div class="two">
+   <div>
+    <div class="say me"><div class="bub">1 分に 1 枚なら、そのたびに Lambda でつなぎに行けばいいのではなくて？</div><div class="who"><img src="img/metan_face.webp" alt="" width="56" height="56">めたん</div></div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">ストリームは<b>つなぐたびに URL を引いて、キーフレームを待って</b>…と手間がかかるのだ。だから一度つないだら<b>つなぎっぱなし</b>にして、ふだんは読み捨て、取り出す時刻のコマだけデコードするのだ（OpenCV なら <code>grab()</code> と <code>retrieve()</code>）。</div></div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">ずっと動くものは、最長 15 分の Lambda には向かないのだ。Batch も「終わりのある仕事」のための箱なのだ。そこで<b>ECS の Fargate</b>。サーバを持たずに、止めるまで動き続けるコンテナを立てられるのだ。1 分に 1 枚なら GPU もいらないのだ。</div></div>
+   </div>
+   <div class="panel">
+    <div class="scroll"><table class="wrap">
+     <thead><tr><th>置き場所</th><th>ずっと動く</th><th>向いている仕事</th></tr></thead>
+     <tbody>
+      <tr><td>Lambda</td><td class="hl">最長 15 分</td><td>画面と API（起動・停止を頼む係）</td></tr>
+      <tr><td>AWS Batch</td><td>終わりがある前提</td><td>アップロードした動画の解析（lambda_batch_base）</td></tr>
+      <tr><td>ECS Fargate</td><td>止めるまで</td><td>ストリームの見張り（このリポ）</td></tr>
+     </tbody>
+    </table></div>
+    <p class="small">コンテナのイメージは作らない方針。公開イメージ（<code>python:3.12-slim</code> など）を使い、自分のプログラムは起動時に持ってくる。lambda_batch_base の Batch と同じやり方なのだ。</p>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="band alt" id="task">
+ <div class="in">
+  <h2>サービスではなく、プロジェクトごとに RunTask なのだ</h2>
+  <div class="two">
+   <div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">最初は ECS の「サービス」で 1 つ動かしていたのだ。でも使ってもらったら「<b>1 アカウントで 1 つしか起動できない</b>」と言われたのだ。カメラごとに見張りを立てたいのに、サービスは<b>タスクごとに環境変数を変えられない</b>のだ。</div></div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">だから<b>プロジェクトごとに RunTask</b> でタスクを 1 つ立てるのだ。目印に <code>startedBy</code> にプロジェクト ID を入れて、<code>PROJECT_ID</code> と <code>PROJECT_NAME</code> を上書きで渡す。止めるのは StopTask、様子は DescribeTasks、ログは CloudWatch Logs のそのタスクの流れだけを読むのだ。</div></div>
+    <div class="say me"><div class="bub">プロジェクトは誰のものなの？</div><div class="who"><img src="img/metan_face.webp" alt="" width="56" height="56">めたん</div></div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub"><b>会社のもの</b>なのだ。lambda_batch_base のプロジェクトと同じで、同じ会社のメンバーなら誰でも起動・停止・ログが見られる。ほかの会社からは見えないのだ。何を動かせるか（種類）は <code>spec/watchers.json</code> に書くのだ。</div></div>
+   </div>
+   <div class="panel">
+    <h3 style="margin-top:0">画面から押して測った時間（2 プロジェクト同時）</h3>
+    <div id="tm"></div>
+    <p class="small">RESUME.md の実測。C++ 版・Python 版のサーバとも同じ。止めるときはコンテナに SIGTERM が届き、計算のデモは終了コード 0 で終わる。</p>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="band" id="state">
+ <div class="in">
+  <h2>状態は 5 つ。「落ちました」を見分けるのが大事なのだ</h2>
+  <div class="two">
+   <div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">DB には<b>「動かしておきたいか」</b>（desired）を持っておいて、ECS か手元のプロセスから<b>「本当に動いているか」</b>を聞くのだ。この 2 つを組み合わせると、状態が 5 つに決まるのだ。</div></div>
+    <div class="say me"><div class="bub">crashed は、止めていないのに止まっている、ということね。</div><div class="who"><img src="img/metan_face.webp" alt="" width="56" height="56">めたん</div></div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">そうなのだ。画面では「落ちました」と出して、最後の出来事（<code>exited (code 1)</code> など）も並べるのだ。見張りが知らないうちに止まっているのが、いちばん困るからなのだ。下のボタンで動かしてみるのだ。</div></div>
+   </div>
+   <div class="panel">
+    <svg viewBox="0 0 420 220" role="img" aria-label="状態の図" id="sm" style="width:100%;height:auto">
+     <defs><marker id="ar2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+     <g fill="none" stroke="currentColor" stroke-width="2.5" style="color:var(--sub)">
+      <path d="M104 40 H152" marker-end="url(#ar2)"/><path d="M260 40 H308" marker-end="url(#ar2)"/>
+      <path d="M362 62 V140 H262" marker-end="url(#ar2)"/><path d="M160 162 H58 V64" marker-end="url(#ar2)"/>
+      <path d="M362 62 C362 200 300 200 274 200" marker-end="url(#ar2)" stroke-dasharray="5 5"/>
+      <path d="M158 200 C40 200 30 120 40 66" marker-end="url(#ar2)" stroke-dasharray="5 5"/>
+     </g>
+     <g font-size="15" font-weight="800" text-anchor="middle">
+      <g data-s="stopped"><rect x="6" y="18" width="98" height="44" rx="22"/><text x="55" y="45">停止</text></g>
+      <g data-s="starting"><rect x="158" y="18" width="102" height="44" rx="22"/><text x="209" y="45">起動中</text></g>
+      <g data-s="running"><rect x="314" y="18" width="98" height="44" rx="22"/><text x="363" y="45">動作中</text></g>
+      <g data-s="stopping"><rect x="164" y="140" width="98" height="44" rx="22"/><text x="213" y="167">停止中</text></g>
+      <g data-s="crashed"><rect x="164" y="186" width="110" height="32" rx="16"/><text x="219" y="207">落ちました</text></g>
+     </g>
+    </svg>
+    <div class="chips" id="smb"></div>
+    <p class="small" id="smm"></p>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="band alt" id="restart">
+ <div class="in">
+  <h2>落ちたら立て直す。でも何でもかんでもではないのだ</h2>
+  <div class="two">
+   <div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">サービスをやめたぶん、落ちても ECS は勝手に立ち上げ直さなくなったのだ。そこで<b>コンテナの restartPolicy</b> をタスク定義に書いたのだ。RunTask のタスクでも、ECS が<b>同じタスクの中で</b>コンテナを立て直してくれる。タスク ID もログの流れも変わらないのだ。</div></div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">決まりは 3 つなのだ。① 有効か ② <b>無視する終了コード</b>（0 は「ちゃんと終わった」だから立て直さない）③ <b>restart_attempt_period</b>：これだけの秒数動いていないと立て直さない。起動してすぐ落ちるものを延々と立て直さないための決まりなのだ。</div></div>
+    <div class="say me"><div class="bub">試したのかしら？</div><div class="who"><img src="img/metan_face.webp" alt="" width="56" height="56">めたん</div></div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">AWS で、60 秒の決まりにして 70 秒でわざと終了コード 1 で落としたら、<b>約 9 秒後に同じタスクの中で 2 回目の「start:」</b>が出て、タスクはずっと RUNNING のままだったのだ。停止を押したときは SIGTERM → 終了コード 0 で、立て直さずに止まったのだ。右で試してみるのだ。</div></div>
+   </div>
+   <div class="panel">
+    <div class="small" style="margin-bottom:6px">決まりは <code>spec/watchers.json</code> の compute と同じ：有効、無視する終了コード [0]、restart_attempt_period 300 秒。</div>
+    <label for="rs">動き出してから落ちるまで：<span id="rsv"></span></label>
+    <input type="range" id="rs" min="0" max="900" step="10" value="420" style="width:100%">
+    <label>終了コード</label>
+    <div class="chips" id="rc"></div>
+    <div class="chips"><button id="rstop" aria-pressed="false">停止ボタンを押した</button></div>
+    <svg viewBox="0 0 400 54" style="width:100%;height:auto" aria-hidden="true">
+     <rect x="0" y="18" width="400" height="18" rx="6" fill="var(--zp)"/>
+     <rect id="rbar" x="0" y="18" width="0" height="18" rx="6" fill="var(--z)"/>
+     <line x1="133.3" x2="133.3" y1="8" y2="46" stroke="var(--acc)" stroke-width="3"/>
+     <text x="138" y="12" font-size="11" fill="currentColor">300 秒</text>
+     <text x="0" y="52" font-size="11" fill="currentColor">起動</text><text x="400" y="52" font-size="11" text-anchor="end" fill="currentColor">900 秒</text>
+    </svg>
+    <p id="rres" style="font-weight:700"></p>
+    <p class="small" id="rwhy"></p>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="band" id="local">
+ <div class="in">
+  <h2>手元でも、同じ決まりで同じに動くのだ</h2>
+  <div class="say me"><div class="bub">AWS が無いと開発できないのは困るわね。</div><div class="who"><img src="img/metan_face.webp" alt="" width="56" height="56">めたん</div></div>
+  <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">環境変数 <code>ECS_CLUSTER</code> が無ければ、サーバは見張り役を<b>手元の子プロセス</b>として立てるのだ。API も画面も同じ。テストは手元で全部流せるのだ。</div></div>
+  <div class="steps">
+   <div><b class="t">プロセス ID は DB に</b>ECS ならタスクの ARN、手元なら pid を同じ欄に入れるのだ。ログは <code>DATA_ROOT/watch/&lt;id&gt;/log.txt</code>。</div>
+   <div><b class="t">見張りのスレッド</b>サーバが子の終わりを待って、ECS と同じ 3 つの決まりで立て直すのだ。動いた時間は子を立てた時刻から数えるのだ。</div>
+   <div><b class="t">終了コードをそろえる</b>シグナルで終わったら 128 + 番号（SIGTERM なら 143）。C++ 版と Python 版で同じに数えるのだ。</div>
+   <div><b class="t">日本語の名前も渡す</b>Windows の C++ 版は Unicode の環境ブロックで子を立てて、日本語のプロジェクト名をそのまま渡すのだ。</div>
+  </div>
+  <div class="say" style="margin-top:22px"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">ログイン、会社とメンバー、Safie アカウントの OAuth、SDK なしの SigV4、Lambda に載せるアダプタは、<a href="https://yomei-o.github.io/lambda_batch_base/zunda.html">lambda_batch_base</a> から持ってきたのだ。ローカルアカウントのログインを社内ネットワークだけにする決まりも同じなのだ。そっちの解説も見てほしいのだ。</div></div>
+ </div>
+</section>
+
+<section class="band alt" id="next">
+ <div class="in">
+  <h2>まだ途中なのだ。これからやること</h2>
+  <div class="two">
+   <div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">いま見張り役の中身は、<b>試し用の計算</b>（10 秒おきに円周率と素数）なのだ。起動・停止・ログ・立て直しの土台を先に固めたのだ。</div></div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">最初のデモは<b>首都高のライブカメラで 1 分に 1 回、渋滞しているかを判定</b>するつもりなのだ。でも AWS から YouTube のライブを引いたら「ボットではないことを確認」で止められたのだ。データセンターの IP は断られるのだ。cookie で避けるのは規約上やらないから、<b>映像の出どころを考え直している</b>のだ。</div></div>
+    <div class="say me"><div class="bub">手元では引けるのよね？</div><div class="who"><img src="img/metan_face.webp" alt="" width="56" height="56">めたん</div></div>
+    <div class="say"><div class="who"><img src="img/zun_face.webp" alt="" width="56" height="56">ずんだもん</div><div class="bub">手元では 30 秒おきに 3 枚取れたのだ。受信だけ手元に置いて静止画を上げる形もあるし、使ってよい道路カメラを探す手もあるのだ。どっちでも土台の形は変わらないのだ。</div></div>
+   </div>
+   <div class="steps" style="margin-top:0">
+    <div><b class="t">判定のプロセス</b>静止画 → 車の検出（vehicle_det_cpp）と渋滞の判別（traffic_jam_cpp）。昼と夜で設定を切り替えるのだ。</div>
+    <div><b class="t">受信のプロセス</b>つなぎっぱなし、1 分に 1 枚、切れたらつなぎ直し。URL の期限が来たら引き直すのだ。</div>
+    <div><b class="t">知らせる</b>状態が変わったときだけメール（SES）。2 回続けて渋滞なら送り、解消したら 1 回なのだ。</div>
+    <div><b class="t">タスクごと止まったとき</b>Fargate の入れ替えなどは restartPolicy では拾えないのだ。EventBridge のタスク停止の知らせで拾うのだ。</div>
+   </div>
+  </div>
+ </div>
+</section>
+
+<footer class="band">
+ <div class="in">
+  出典：<a href="https://github.com/yomei-o/stream_watch_base">yomei-o/stream_watch_base</a> の README と RESUME.md、<code>python/testsv_api_watch.py</code>、<code>cpp/main/testsv_api_watch.h</code>、<code>spec/watchers.json</code>。ずんだもん・四国めたんのイラストは<a href="https://zunko.jp/con_illust.html">東北ずん子・ずんだもんプロジェクトの公式素材</a>を<a href="https://zunko.jp/guideline.html">ガイドライン</a>に沿って切り抜いて使っています（SSS合同会社）。
+ </div>
+</footer>
+
+<script>
+const $=id=>document.getElementById(id);
+function row(label,frac,val,neg){return '<div class="row"><span>'+label+'</span><div class="bar'+(neg?' neg':'')+'"><span style="width:'+Math.max(1,Math.min(100,frac*100)).toFixed(1)+'%"></span></div><span class="num">'+val+'</span></div>'}
+$("tm").innerHTML=row("起動 → 動作中",25/40,"約 25 秒")+row("ログが出る",40/40,"約 40 秒")+row("停止 → 止まる",40/40,"約 40 秒")+row("落ちて → 立て直し",9/40,"約 9 秒",true);
+
+// ---- 状態（stopped / starting / running / stopping / crashed）----
+let st="stopped";
+const MSG={stopped:"止まっているのだ。起動を押すと RunTask（手元なら子プロセス）。",
+ starting:"desired=1、まだ動いていない。ECS がコンテナを用意しているのだ（約 25 秒）。",
+ running:"desired=1 で動いている。見張り中なのだ。",
+ stopping:"desired=0、まだ動いている。SIGTERM を送って終わるのを待っているのだ。",
+ crashed:"desired=1 なのに止まっている。立て直しの決まりに当てはまらなかったのだ（すぐ落ちた・決まりがオフなど）。"};
+const OPS={stopped:[["起動","starting"]],starting:[["動き出した","running"],["すぐ落ちた","crashed"]],running:[["停止","stopping"],["落ちた（立て直さない）","crashed"]],stopping:[["止まった","stopped"]],crashed:[["もう一度起動","starting"],["停止","stopped"]]};
+function draw(){
+  document.querySelectorAll("#sm [data-s]").forEach(g=>{const on=g.dataset.s===st;const r=g.querySelector("rect"),t=g.querySelector("text");
+    r.setAttribute("fill",on?(st==="crashed"?"#e8476b":"#8bc34a"):"var(--card)");r.setAttribute("stroke",st==="crashed"&&on?"#e8476b":"#8bc34a");r.setAttribute("stroke-width","3");
+    t.setAttribute("fill",on?"#14200c":"currentColor")});
+  $("smb").innerHTML="";OPS[st].forEach(([l,n])=>{const b=document.createElement("button");b.textContent=l;b.onclick=()=>{st=n;draw()};$("smb").appendChild(b)});
+  $("smm").textContent=MSG[st];
+}
+draw();
+
+// ---- 立て直しの決まり（testsv_api_watch の watch_child と同じ判定）----
+const RULE={enabled:true,ignored:[0],period:300};
+let code=1,stopped=false;
+const CODES=[[0,"0（正常に終わった）"],[1,"1（エラー）"],[137,"137（SIGKILL）"],[143,"143（SIGTERM）"]];
+CODES.forEach(([c,l])=>{const b=document.createElement("button");b.textContent=l;b.dataset.c=c;b.onclick=()=>{code=c;rs()};$("rc").appendChild(b)});
+$("rstop").onclick=()=>{stopped=!stopped;rs()};
+function rs(){
+  const t=+$("rs").value;$("rsv").textContent=t+" 秒";
+  $("rbar").setAttribute("width",(t/900*400).toFixed(1));
+  document.querySelectorAll("#rc button").forEach(b=>b.setAttribute("aria-pressed",String(+b.dataset.c===code)));
+  $("rstop").setAttribute("aria-pressed",String(stopped));
+  let res,why;
+  if(stopped){res="止まる（停止）";why="止める操作をしたので立て直さないのだ。ECS では StopTask でタスクごと終わるのだ。"}
+  else if(!RULE.enabled){res="落ちました";why="決まりがオフなのだ。"}
+  else if(RULE.ignored.includes(code)){res="落ちました（終了コード "+code+"）";why="終了コード "+code+" は「無視する終了コード」なので立て直さないのだ。"}
+  else if(t<RULE.period){res="落ちました（終了コード "+code+"）";why=t+" 秒しか動いていないので立て直さないのだ。300 秒より早く落ちるものは、立て直しても同じように落ちそうだからなのだ。"}
+  else{res="立て直す（同じタスクの中で）";why=t+" 秒動いてから終了コード "+code+" で落ちたので、コンテナをもう一度立てるのだ。画面の出来事は「restarted after exit "+code+"」になるのだ。"}
+  $("rres").textContent="→ "+res;$("rres").style.color=res.startsWith("立て直す")?"var(--zd)":"var(--acc)";
+  $("rwhy").textContent=why;
+}
+$("rs").addEventListener("input",rs);rs();
+</script>
+
+</body>
+</html>
